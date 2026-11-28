@@ -4246,6 +4246,7 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
     memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
     memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
     memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
+    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
 
     crypto_memzero(new_session_sk, sizeof(new_session_sk));
     crypto_memunlock(new_session_sk, sizeof(new_session_sk));
@@ -5939,6 +5940,10 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     const uint8_t *sender_session_pk = data;
 
+    // With the same session key, we handled this response before: it's a copy, or the peer sent
+    // it again because our ack was lost. A peer that starts over sends a new key.
+    const bool again = gconn->handshaked && pk_equal(gconn->peer_session_public_key, sender_session_pk);
+
     if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
         return -1;
     }
@@ -5952,7 +5957,10 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     set_sig_pk(gconn->addr.public_key, sig_pk);
 
-    gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    // Resetting the id again would make us wait for messages we already received.
+    if (!again) {
+        gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    }
 
     gconn->handshaked = true;
 
@@ -6054,6 +6062,13 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
         }
 
         if (gconn->handshaked) {
+            // A request with the same session key is a copy. A peer that starts over sends a
+            // new key.
+            if (pk_equal(gconn->peer_session_public_key, data)) {
+                LOGGER_DEBUG(chat->log, "Handshaked peer %d sent its handshake request again; ignoring", peer_number);
+                return peer_number;
+            }
+
             gconn->handshaked = false;
             LOGGER_DEBUG(chat->log, "Handshaked peer sent a handshake request");
             return -1;
