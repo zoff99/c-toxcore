@@ -859,6 +859,9 @@ int32_t decrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
  * Use if this is not a one-time communication. @ref encrypt_precompute does the
  * shared-key generation once so it does not have to be performed on every
  * encrypt/decrypt.
+ * When it fails, it either does not touch @p shared_key, or it was zeroed-out.
+ *
+ * @retval 0 on success.
  */
 non_null()
 int32_t encrypt_precompute(const uint8_t *public_key, const uint8_t *secret_key, uint8_t *shared_key);
@@ -2242,8 +2245,8 @@ typedef struct Onion_Path {
  *
  * new_path must be an empty memory location of at least Onion_Path size.
  *
- * return -1 on failure.
- * return 0 on success.
+ * @retval -1 on failure.
+ * @retval 0 on success.
  */
 non_null()
 int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, const Node_format *nodes);
@@ -4233,6 +4236,7 @@ typedef struct GC_Connection {
     uint8_t     session_public_key[ENC_PUBLIC_KEY_SIZE];   /* self session public key for this peer */
     uint8_t     session_secret_key[ENC_SECRET_KEY_SIZE];   /* self session secret key for this peer */
     uint8_t     session_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* made with our session sk and peer's session pk */
+    uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
 
     int         tcp_connection_num;
     uint64_t    last_sent_tcp_relays_time;  /* the last time we attempted to send this peer our tcp relays */
@@ -14332,9 +14336,11 @@ void gcc_resend_packets(const GC_Chat *chat, GC_Connection *gconn);
  *
  * Puts the result in the shared session key buffer for `gconn`, which must have room for
  * CRYPTO_SHARED_KEY_SIZE bytes. This resulting shared key should be treated as a secret key.
+ *
+ * @return True on success.
  */
 non_null()
-void gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
+bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
 
 /** @brief Return true if we have a direct connection with `gconn`. */
 non_null()
@@ -20951,7 +20957,11 @@ int32_t encrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
     }
 
     uint8_t k[crypto_box_BEFORENMBYTES];
-    encrypt_precompute(public_key, secret_key, k);
+
+    if (encrypt_precompute(public_key, secret_key, k) != 0) {
+        return -1;
+    }
+
     const int ret = encrypt_data_symmetric(k, nonce, plain, length, encrypted);
     crypto_memzero(k, sizeof(k));
     return ret;
@@ -20965,7 +20975,11 @@ int32_t decrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
     }
 
     uint8_t k[crypto_box_BEFORENMBYTES];
-    encrypt_precompute(public_key, secret_key, k);
+
+    if (encrypt_precompute(public_key, secret_key, k) != 0) {
+        return -1;
+    }
+
     const int ret = decrypt_data_symmetric(k, nonce, encrypted, length, plain);
     crypto_memzero(k, sizeof(k));
     return ret;
@@ -23982,6 +23996,26 @@ void kill_dht(DHT *dht)
 #define MAX_SAVED_DHT_NODES (((DHT_FAKE_FRIEND_NUMBER * MAX_FRIEND_CLIENTS) + LCLIENT_LIST) * 2)
 
 non_null()
+static bool node_in_client_list(const Client_data *list, uint32_t length, const Node_format *node)
+{
+    for (uint32_t i = 0; i < length; ++i) {
+        if (!pk_equal(list[i].public_key, node->public_key)) {
+            continue;
+        }
+
+        if (list[i].assoc4.timestamp != 0 && ipport_equal(&list[i].assoc4.ip_port, &node->ip_port)) {
+            return true;
+        }
+
+        if (list[i].assoc6.timestamp != 0 && ipport_equal(&list[i].assoc6.ip_port, &node->ip_port)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+non_null()
 static bool node_in_list(const Node_format *list, uint32_t length, const Node_format *node)
 {
     for (uint32_t i = 0; i < length; ++i) {
@@ -23994,52 +24028,62 @@ static bool node_in_list(const Node_format *list, uint32_t length, const Node_fo
     return false;
 }
 
-typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
-
-/** @brief Emits a node unless an identical one was already gathered.
- *
- * The live client lists overlap: the same node is regularly both in
- * `close_clientlist` and in a fake friend's `client_list`. They have to be
- * deduplicated as well, not just the loaded nodes, otherwise the first save
- * contains duplicates that the next save (where they arrive as loaded nodes)
- * drops, and a store/load/store cycle changes the state.
- */
-non_null(1, 2, 3, 4, 5) nullable(6)
-static void dht_save_gather_node(Node_format *gathered, uint32_t *entries, const uint8_t *public_key,
-                                 const IP_Port *ipport, dht_gather_cb *callback, void *userdata)
+/** Whether the close list or one of the first num_friends friends' lists has the node. */
+non_null()
+static bool node_in_dht_lists(const DHT *dht, uint32_t num_friends, const Node_format *node)
 {
-    Node_format node;
-    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    node.ip_port = *ipport;
-
-    if (node_in_list(gathered, *entries, &node)) {
-        return;
+    if (node_in_client_list(dht->close_clientlist, LCLIENT_LIST, node)) {
+        return true;
     }
 
-    gathered[*entries] = node;
-    ++*entries;
+    for (uint32_t i = 0; i < num_friends; ++i) {
+        if (node_in_client_list(dht->friends_list[i].client_list, MAX_FRIEND_CLIENTS, node)) {
+            return true;
+        }
+    }
 
-    callback(public_key, ipport, userdata);
+    return false;
+}
+
+typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
+
+/** Gathers a friend's client, unless the close list or an earlier friend's list already gave it. */
+non_null(1, 3, 4, 5) nullable(6)
+static uint32_t dht_save_gather_friend_client(const DHT *dht, uint32_t friend_index,
+        const uint8_t *public_key, const IPPTsPng *assoc,
+        dht_gather_cb *callback, void *userdata)
+{
+    if (assoc->timestamp == 0) {
+        return 0;
+    }
+
+    Node_format node;
+    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    node.ip_port = assoc->ip_port;
+
+    if (node_in_dht_lists(dht, friend_index, &node)) {
+        return 0;
+    }
+
+    callback(public_key, &assoc->ip_port, userdata);
+    return 1;
 }
 
 /** Calls callback for each entry worth saving */
 non_null(1, 2) nullable(3)
 static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userdata)
 {
-    /* Bounds itself: the live lists hold at most MAX_SAVED_DHT_NODES entries and
-     * the loaded loop below stops at that number. */
-    Node_format gathered[MAX_SAVED_DHT_NODES];
     uint32_t entries = 0;
 
     for (uint32_t i = 0; i < LCLIENT_LIST; ++i) {
         if (dht->close_clientlist[i].assoc4.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc4.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc4.ip_port, userdata);
+            ++entries;
         }
 
         if (dht->close_clientlist[i].assoc6.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc6.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc6.ip_port, userdata);
+            ++entries;
         }
     }
 
@@ -24047,21 +24091,27 @@ static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userd
         const DHT_Friend *const fr = &dht->friends_list[i];
 
         for (uint32_t j = 0; j < MAX_FRIEND_CLIENTS; ++j) {
-            if (fr->client_list[j].assoc4.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc4.ip_port, callback, userdata);
-            }
-
-            if (fr->client_list[j].assoc6.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc6.ip_port, callback, userdata);
-            }
+            const Client_data *const client = &fr->client_list[j];
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc4, callback, userdata);
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc6, callback, userdata);
         }
     }
 
+    const uint32_t num_saved_friends = min_u32(DHT_FAKE_FRIEND_NUMBER, dht->num_friends);
+
     for (uint32_t i = 0; i < dht->loaded_num_nodes && entries < MAX_SAVED_DHT_NODES; ++i) {
-        dht_save_gather_node(gathered, &entries, dht->loaded_nodes_list[i].public_key,
-                             &dht->loaded_nodes_list[i].ip_port, callback, userdata);
+        /* check for duplicate */
+        if (node_in_dht_lists(dht, num_saved_friends, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        /* growing self dedup */
+        if (node_in_list(dht->loaded_nodes_list, i, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        callback(dht->loaded_nodes_list[i].public_key, &dht->loaded_nodes_list[i].ip_port, userdata);
+        ++entries;
     }
 }
 
@@ -33156,6 +33206,11 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
         return -6;
     }
 
+    // A confirmed peer that reconnects may have changed its name or status.
+    const bool new_nick = peer->nick_length != peer_info->nick_length
+                          || memcmp(peer->nick, peer_info->nick, peer_info->nick_length) != 0;
+    const bool new_status = peer->status != peer_info->status;
+
     if (peer_update(chat, peer_info, peer_number) == -1) {
         LOGGER_WARNING(chat->log, "peer_update() failed");
         free(peer_info);
@@ -33166,6 +33221,14 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
 
     const bool was_confirmed = gconn->confirmed;
     gconn->confirmed = true;
+
+    if (was_confirmed && new_nick && c->nick_change != nullptr) {
+        c->nick_change(c->messenger, chat->group_number, peer->peer_id, peer->nick, peer->nick_length, userdata);
+    }
+
+    if (was_confirmed && new_status && c->status_change != nullptr) {
+        c->status_change(c->messenger, chat->group_number, peer->peer_id, peer->status, userdata);
+    }
 
     update_gc_peer_roles(chat);
 
@@ -34481,10 +34544,10 @@ static int handle_gc_topic(const GC_Session *c, GC_Chat *chat, const GC_Peer *pe
 
 /** @brief Handles a key exchange packet.
  *
- * Return 0 if packet is handled correctly.
- * Return -1 if length is invalid.
- * Return -2 if we fail to create a new session keypair.
- * Return -3 if response packet fails to send.
+ * @retval 0 if packet is handled correctly.
+ * @retval -1 if length is invalid.
+ * @retval -2 if we failed to create a new session shared key.
+ * @retval -3 if response packet fails to send.
  */
 non_null()
 static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, const uint8_t *data, uint16_t length)
@@ -34505,7 +34568,10 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         }
 
         // now that we have response we can compute our new shared key and begin using it
-        gcc_make_session_shared_key(gconn, sender_public_session_key);
+        if (!gcc_make_session_shared_key(gconn, sender_public_session_key)) {
+            LOGGER_WARNING(chat->log, "failed generating session shared key with peer %u", gconn->public_key_hash);
+            return -2;
+        }
 
         gconn->pending_key_rotation_request = false;
 
@@ -34520,12 +34586,20 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
     uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_pk[ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_sk[ENC_SECRET_KEY_SIZE];
+    uint8_t new_session_shared_key[CRYPTO_SHARED_KEY_SIZE];
 
     net_pack_bool(&response[0], true);
 
     crypto_memlock(new_session_sk, sizeof(new_session_sk));
 
     create_gc_session_keypair(chat->log, chat->rng, new_session_pk, new_session_sk);
+
+    // equivalent to gcc_make_session_shared_key()
+    if (encrypt_precompute(sender_public_session_key, new_session_sk, new_session_shared_key) != 0) {
+        crypto_memzero(new_session_sk, sizeof(new_session_sk));
+        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+        return -2;
+    }
 
     memcpy(response + 1, new_session_pk, ENC_PUBLIC_KEY_SIZE);
 
@@ -34538,14 +34612,15 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         return -3;
     }
 
-    // save new keys and compute new shared key AFTER sending response packet with old key
+    // save new keys AFTER sending response packet with old key
     memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
     memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
-
-    gcc_make_session_shared_key(gconn, sender_public_session_key);
+    memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
+    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
 
     crypto_memzero(new_session_sk, sizeof(new_session_sk));
     crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+    crypto_memzero(new_session_shared_key, sizeof(new_session_shared_key));
 
     gconn->last_key_rotation = mono_time_get(chat->mono_time);
 
@@ -36235,7 +36310,13 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    // With the same session key, we handled this response before: it's a copy, or the peer sent
+    // it again because our ack was lost. A peer that starts over sends a new key.
+    const bool again = gconn->handshaked && pk_equal(gconn->peer_session_public_key, sender_session_pk);
+
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        return -1;
+    }
 
     const uint8_t *sig_pk = data + ENC_PUBLIC_KEY_SIZE;
 
@@ -36246,7 +36327,10 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     set_sig_pk(gconn->addr.public_key, sig_pk);
 
-    gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    // Resetting the id again would make us wait for messages we already received.
+    if (!again) {
+        gcc_set_recv_message_id(gconn, 2);  // handshake response is always second packet
+    }
 
     gconn->handshaked = true;
 
@@ -36348,6 +36432,13 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
         }
 
         if (gconn->handshaked) {
+            // A request with the same session key is a copy. A peer that starts over sends a
+            // new key.
+            if (pk_equal(gconn->peer_session_public_key, data)) {
+                LOGGER_DEBUG(chat->log, "Handshaked peer %d sent its handshake request again; ignoring", peer_number);
+                return peer_number;
+            }
+
             gconn->handshaked = false;
             LOGGER_DEBUG(chat->log, "Handshaked peer sent a handshake request");
             return -1;
@@ -36402,7 +36493,11 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        LOGGER_WARNING(chat->log, "Session shared key generation failed.");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
+        return -1;
+    }
 
     if (!validate_sig_pk(get_enc_key(gconn->addr.public_key), public_sig_key)) {
         LOGGER_ERROR(chat->log, "Signature key did not match encryption key.");
@@ -36417,8 +36512,8 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
     set_sig_pk(gconn->addr.public_key, public_sig_key);
 
     if (join_type == HJ_PUBLIC && !is_public_chat(chat)) {
-        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         LOGGER_DEBUG(chat->log, "Ignoring invalid invite request");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         return -1;
     }
 
@@ -40070,9 +40165,14 @@ bool gcc_encrypt_and_send_lossless_packet(const GC_Chat *chat, GC_Connection *gc
     return true;
 }
 
-void gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk)
+bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk)
 {
-    encrypt_precompute(sender_pk, gconn->session_secret_key, gconn->session_shared_key);
+    if (encrypt_precompute(sender_pk, gconn->session_secret_key, gconn->session_shared_key) != 0) {
+        return false;
+    }
+
+    memcpy(gconn->peer_session_public_key, sender_pk, ENC_PUBLIC_KEY_SIZE);
+    return true;
 }
 
 bool gcc_conn_is_direct(const Mono_Time *mono_time, const GC_Connection *gconn)
@@ -48866,7 +48966,9 @@ static int handle_packet_crypto_hs(Net_Crypto *c, int crypt_connection_id, const
     }
 
     if (pk_equal(dht_public_key, conn->dht_public_key)) {
-        encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+        if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+            return -1;
+        }
 
         if (conn->status == CRYPTO_CONN_COOKIE_REQUESTING) {
             if (create_send_handshake(c, crypt_connection_id, cookie, dht_public_key) != 0) {
@@ -49154,7 +49256,11 @@ static int handle_new_connection_handshake(Net_Crypto *c, const IP_Port *source,
 
             memcpy(conn->recv_nonce, n_c.recv_nonce, CRYPTO_NONCE_SIZE);
             memcpy(conn->peersessionpublic_key, n_c.peersessionpublic_key, CRYPTO_PUBLIC_KEY_SIZE);
-            encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+
+            if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+                free(n_c.cookie);
+                return -1;
+            }
 
             crypto_connection_add_source(c, crypt_connection_id, source);
 
@@ -49212,7 +49318,13 @@ int accept_crypto_connection(Net_Crypto *c, const New_Connection *n_c)
     memcpy(conn->peersessionpublic_key, n_c->peersessionpublic_key, CRYPTO_PUBLIC_KEY_SIZE);
     random_nonce(c->rng, conn->sent_nonce);
     crypto_new_keypair(c->rng, conn->sessionpublic_key, conn->sessionsecret_key);
-    encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key);
+
+    if (encrypt_precompute(conn->peersessionpublic_key, conn->sessionsecret_key, conn->shared_key) != 0) {
+        kill_tcp_connection_to(c->tcp_c, conn->connection_number_tcp);
+        wipe_crypto_connection(c, crypt_connection_id);
+        return -1;
+    }
+
     conn->status = CRYPTO_CONN_NOT_CONFIRMED;
 
     if (create_send_handshake(c, crypt_connection_id, n_c->cookie, n_c->dht_public_key) != 0) {
@@ -53821,8 +53933,8 @@ static int ipport_unpack(IP_Port *target, const uint8_t *data, unsigned int data
  *
  * new_path must be an empty memory location of at least Onion_Path size.
  *
- * return -1 on failure.
- * return 0 on success.
+ * @retval -1 on failure.
+ * @retval 0 on success.
  */
 int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, const Node_format *nodes)
 {
@@ -53830,29 +53942,52 @@ int create_onion_path(const Random *rng, const DHT *dht, Onion_Path *new_path, c
         return -1;
     }
 
-    encrypt_precompute(nodes[0].public_key, dht_get_self_secret_key(dht), new_path->shared_key1);
-    memcpy(new_path->public_key1, dht_get_self_public_key(dht), CRYPTO_PUBLIC_KEY_SIZE);
+    Onion_Path temp_path;
+
+    // If the first hop is a tcp-relay, pubkey and sharedkey are never written or read, so we ignore the error.
+    // TODO(Green-Sky): refactor how tcp-relay onions work, maybe do a separate 2 hop onion path function.
+    if (encrypt_precompute(nodes[0].public_key, dht_get_self_secret_key(dht), temp_path.shared_key1) != 0 &&
+            !net_family_is_tcp_server(nodes[0].ip_port.ip.family)) {
+        return -1;
+    }
+
+    memcpy(temp_path.public_key1, dht_get_self_public_key(dht), CRYPTO_PUBLIC_KEY_SIZE);
 
     uint8_t random_public_key[CRYPTO_PUBLIC_KEY_SIZE];
     uint8_t random_secret_key[CRYPTO_SECRET_KEY_SIZE];
 
     crypto_new_keypair(rng, random_public_key, random_secret_key);
-    encrypt_precompute(nodes[1].public_key, random_secret_key, new_path->shared_key2);
-    memcpy(new_path->public_key2, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    if (encrypt_precompute(nodes[1].public_key, random_secret_key, temp_path.shared_key2) != 0) {
+        crypto_memzero(random_secret_key, sizeof(random_secret_key));
+        return -1;
+    }
+
+    memcpy(temp_path.public_key2, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
 
     crypto_new_keypair(rng, random_public_key, random_secret_key);
-    encrypt_precompute(nodes[2].public_key, random_secret_key, new_path->shared_key3);
-    memcpy(new_path->public_key3, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    if (encrypt_precompute(nodes[2].public_key, random_secret_key, temp_path.shared_key3) != 0) {
+        crypto_memzero(random_secret_key, sizeof(random_secret_key));
+        return -1;
+    }
+
+    memcpy(temp_path.public_key3, random_public_key, CRYPTO_PUBLIC_KEY_SIZE);
 
     crypto_memzero(random_secret_key, sizeof(random_secret_key));
 
-    new_path->ip_port1 = nodes[0].ip_port;
-    new_path->ip_port2 = nodes[1].ip_port;
-    new_path->ip_port3 = nodes[2].ip_port;
+    temp_path.ip_port1 = nodes[0].ip_port;
+    temp_path.ip_port2 = nodes[1].ip_port;
+    temp_path.ip_port3 = nodes[2].ip_port;
 
-    memcpy(new_path->node_public_key1, nodes[0].public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    memcpy(new_path->node_public_key2, nodes[1].public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    memcpy(new_path->node_public_key3, nodes[2].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key1, nodes[0].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key2, nodes[1].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    memcpy(temp_path.node_public_key3, nodes[2].public_key, CRYPTO_PUBLIC_KEY_SIZE);
+
+    // TODO(Green-Sky): factor out of Onion_Path
+    temp_path.path_num = 0;
+
+    *new_path = temp_path;
 
     return 0;
 }
@@ -58273,9 +58408,9 @@ static int handle_handshake(TCP_Client_Connection *tcp_conn, const uint8_t *data
     }
 
     memcpy(tcp_conn->recv_nonce, plain + CRYPTO_PUBLIC_KEY_SIZE, CRYPTO_NONCE_SIZE);
-    encrypt_precompute(plain, tcp_conn->temp_secret_key, tcp_conn->con.shared_key);
+    const int ret = encrypt_precompute(plain, tcp_conn->temp_secret_key, tcp_conn->con.shared_key);
     crypto_memzero(tcp_conn->temp_secret_key, CRYPTO_SECRET_KEY_SIZE);
-    return 0;
+    return ret;
 }
 
 /**
@@ -58559,7 +58694,14 @@ TCP_Client_Connection *new_TCP_connection(
     temp->con.net_profile = net_profile;
     memcpy(temp->public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
     memcpy(temp->self_public_key, self_public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    encrypt_precompute(temp->public_key, self_secret_key, temp->con.shared_key);
+
+    if (encrypt_precompute(temp->public_key, self_secret_key, temp->con.shared_key) != 0) {
+        LOGGER_WARNING(logger, "Failed to precompute shared key.");
+        free(temp);
+        kill_sock(ns, sock);
+        return nullptr;
+    }
+
     temp->ip_port = *ip_port;
     temp->proxy_info = *proxy_info;
 
@@ -58580,8 +58722,8 @@ TCP_Client_Connection *new_TCP_connection(
             temp->status = TCP_CLIENT_CONNECTING;
 
             if (generate_handshake(temp) == -1) {
-                kill_sock(ns, sock);
                 free(temp);
+                kill_sock(ns, sock);
                 return nullptr;
             }
 
@@ -61370,7 +61512,12 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     }
 
     uint8_t shared_key[CRYPTO_SHARED_KEY_SIZE];
-    encrypt_precompute(data, self_secret_key, shared_key);
+
+    if (encrypt_precompute(data, self_secret_key, shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, shared key pre-computation failed");
+        return -1;
+    }
+
     uint8_t plain[TCP_HANDSHAKE_PLAIN_SIZE];
     int len = decrypt_data_symmetric(shared_key, data + CRYPTO_PUBLIC_KEY_SIZE,
                                      data + CRYPTO_PUBLIC_KEY_SIZE + CRYPTO_NONCE_SIZE, TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE, plain);
@@ -61395,15 +61542,24 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     len = encrypt_data_symmetric(shared_key, response, resp_plain, TCP_HANDSHAKE_PLAIN_SIZE,
                                  response + CRYPTO_NONCE_SIZE);
 
+    crypto_memzero(shared_key, sizeof(shared_key));
+
     if (len != TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE) {
-        crypto_memzero(shared_key, sizeof(shared_key));
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
         return -1;
     }
+
+    if (encrypt_precompute(plain, temp_secret_key, con->con.shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, session shared key precomputation failed");
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
+        return -1;
+    }
+
+    crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
 
     IP_Port ipp = {{{0}}};
 
     if (TCP_SERVER_HANDSHAKE_SIZE != net_send(con->con.ns, logger, con->con.sock, response, TCP_SERVER_HANDSHAKE_SIZE, &ipp, con->con.net_profile)) {
-        crypto_memzero(shared_key, sizeof(shared_key));
         return -1;
     }
 
@@ -61412,10 +61568,7 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     netprof_record_packet(con->con.net_profile, 0x1a, TCP_SERVER_HANDSHAKE_SIZE, PACKET_DIRECTION_SEND);
     // --- END NEW ---
 
-    encrypt_precompute(plain, temp_secret_key, con->con.shared_key);
     con->status = TCP_STATUS_UNCONFIRMED;
-
-    crypto_memzero(shared_key, sizeof(shared_key));
 
     return 1;
 }
