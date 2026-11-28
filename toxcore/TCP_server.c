@@ -325,7 +325,12 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     }
 
     uint8_t shared_key[CRYPTO_SHARED_KEY_SIZE];
-    encrypt_precompute(data, self_secret_key, shared_key);
+
+    if (encrypt_precompute(data, self_secret_key, shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, shared key pre-computation failed");
+        return -1;
+    }
+
     uint8_t plain[TCP_HANDSHAKE_PLAIN_SIZE];
     int len = decrypt_data_symmetric(shared_key, data + CRYPTO_PUBLIC_KEY_SIZE,
                                      data + CRYPTO_PUBLIC_KEY_SIZE + CRYPTO_NONCE_SIZE, TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE, plain);
@@ -350,15 +355,24 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     len = encrypt_data_symmetric(shared_key, response, resp_plain, TCP_HANDSHAKE_PLAIN_SIZE,
                                  response + CRYPTO_NONCE_SIZE);
 
+    crypto_memzero(shared_key, sizeof(shared_key));
+
     if (len != TCP_HANDSHAKE_PLAIN_SIZE + CRYPTO_MAC_SIZE) {
-        crypto_memzero(shared_key, sizeof(shared_key));
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
         return -1;
     }
+
+    if (encrypt_precompute(plain, temp_secret_key, con->con.shared_key) != 0) {
+        LOGGER_ERROR(logger, "invalid TCP handshake, session shared key precomputation failed");
+        crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
+        return -1;
+    }
+
+    crypto_memzero(temp_secret_key, sizeof(temp_secret_key));
 
     IP_Port ipp = {{{0}}};
 
     if (TCP_SERVER_HANDSHAKE_SIZE != net_send(con->con.ns, logger, con->con.sock, response, TCP_SERVER_HANDSHAKE_SIZE, &ipp, con->con.net_profile)) {
-        crypto_memzero(shared_key, sizeof(shared_key));
         return -1;
     }
 
@@ -367,10 +381,7 @@ static int handle_TCP_handshake(const Logger *logger, TCP_Secure_Connection *con
     netprof_record_packet(con->con.net_profile, 0x1a, TCP_SERVER_HANDSHAKE_SIZE, PACKET_DIRECTION_SEND);
     // --- END NEW ---
 
-    encrypt_precompute(plain, temp_secret_key, con->con.shared_key);
     con->status = TCP_STATUS_UNCONFIRMED;
-
-    crypto_memzero(shared_key, sizeof(shared_key));
 
     return 1;
 }

@@ -373,6 +373,9 @@ int32_t decrypt_data(const uint8_t *public_key, const uint8_t *secret_key, const
  * Use if this is not a one-time communication. @ref encrypt_precompute does the
  * shared-key generation once so it does not have to be performed on every
  * encrypt/decrypt.
+ * When it fails, it either does not touch @p shared_key, or it was zeroed-out.
+ *
+ * @retval 0 on success.
  */
 non_null()
 int32_t encrypt_precompute(const uint8_t *public_key, const uint8_t *secret_key, uint8_t *shared_key);
