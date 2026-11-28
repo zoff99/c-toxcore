@@ -2844,6 +2844,26 @@ void kill_dht(DHT *dht)
 #define MAX_SAVED_DHT_NODES (((DHT_FAKE_FRIEND_NUMBER * MAX_FRIEND_CLIENTS) + LCLIENT_LIST) * 2)
 
 non_null()
+static bool node_in_client_list(const Client_data *list, uint32_t length, const Node_format *node)
+{
+    for (uint32_t i = 0; i < length; ++i) {
+        if (!pk_equal(list[i].public_key, node->public_key)) {
+            continue;
+        }
+
+        if (list[i].assoc4.timestamp != 0 && ipport_equal(&list[i].assoc4.ip_port, &node->ip_port)) {
+            return true;
+        }
+
+        if (list[i].assoc6.timestamp != 0 && ipport_equal(&list[i].assoc6.ip_port, &node->ip_port)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+non_null()
 static bool node_in_list(const Node_format *list, uint32_t length, const Node_format *node)
 {
     for (uint32_t i = 0; i < length; ++i) {
@@ -2856,52 +2876,62 @@ static bool node_in_list(const Node_format *list, uint32_t length, const Node_fo
     return false;
 }
 
-typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
-
-/** @brief Emits a node unless an identical one was already gathered.
- *
- * The live client lists overlap: the same node is regularly both in
- * `close_clientlist` and in a fake friend's `client_list`. They have to be
- * deduplicated as well, not just the loaded nodes, otherwise the first save
- * contains duplicates that the next save (where they arrive as loaded nodes)
- * drops, and a store/load/store cycle changes the state.
- */
-non_null(1, 2, 3, 4, 5) nullable(6)
-static void dht_save_gather_node(Node_format *gathered, uint32_t *entries, const uint8_t *public_key,
-                                 const IP_Port *ipport, dht_gather_cb *callback, void *userdata)
+/** Whether the close list or one of the first num_friends friends' lists has the node. */
+non_null()
+static bool node_in_dht_lists(const DHT *dht, uint32_t num_friends, const Node_format *node)
 {
-    Node_format node;
-    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    node.ip_port = *ipport;
-
-    if (node_in_list(gathered, *entries, &node)) {
-        return;
+    if (node_in_client_list(dht->close_clientlist, LCLIENT_LIST, node)) {
+        return true;
     }
 
-    gathered[*entries] = node;
-    ++*entries;
+    for (uint32_t i = 0; i < num_friends; ++i) {
+        if (node_in_client_list(dht->friends_list[i].client_list, MAX_FRIEND_CLIENTS, node)) {
+            return true;
+        }
+    }
 
-    callback(public_key, ipport, userdata);
+    return false;
+}
+
+typedef void dht_gather_cb(const uint8_t *public_key, const IP_Port *ipport, void *userdata);
+
+/** Gathers a friend's client, unless the close list or an earlier friend's list already gave it. */
+non_null(1, 3, 4, 5) nullable(6)
+static uint32_t dht_save_gather_friend_client(const DHT *dht, uint32_t friend_index,
+        const uint8_t *public_key, const IPPTsPng *assoc,
+        dht_gather_cb *callback, void *userdata)
+{
+    if (assoc->timestamp == 0) {
+        return 0;
+    }
+
+    Node_format node;
+    memcpy(node.public_key, public_key, CRYPTO_PUBLIC_KEY_SIZE);
+    node.ip_port = assoc->ip_port;
+
+    if (node_in_dht_lists(dht, friend_index, &node)) {
+        return 0;
+    }
+
+    callback(public_key, &assoc->ip_port, userdata);
+    return 1;
 }
 
 /** Calls callback for each entry worth saving */
 non_null(1, 2) nullable(3)
 static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userdata)
 {
-    /* Bounds itself: the live lists hold at most MAX_SAVED_DHT_NODES entries and
-     * the loaded loop below stops at that number. */
-    Node_format gathered[MAX_SAVED_DHT_NODES];
     uint32_t entries = 0;
 
     for (uint32_t i = 0; i < LCLIENT_LIST; ++i) {
         if (dht->close_clientlist[i].assoc4.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc4.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc4.ip_port, userdata);
+            ++entries;
         }
 
         if (dht->close_clientlist[i].assoc6.timestamp != 0) {
-            dht_save_gather_node(gathered, &entries, dht->close_clientlist[i].public_key,
-                                 &dht->close_clientlist[i].assoc6.ip_port, callback, userdata);
+            callback(dht->close_clientlist[i].public_key, &dht->close_clientlist[i].assoc6.ip_port, userdata);
+            ++entries;
         }
     }
 
@@ -2909,21 +2939,27 @@ static void dht_save_gather(const DHT *dht, dht_gather_cb *callback, void *userd
         const DHT_Friend *const fr = &dht->friends_list[i];
 
         for (uint32_t j = 0; j < MAX_FRIEND_CLIENTS; ++j) {
-            if (fr->client_list[j].assoc4.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc4.ip_port, callback, userdata);
-            }
-
-            if (fr->client_list[j].assoc6.timestamp != 0) {
-                dht_save_gather_node(gathered, &entries, fr->client_list[j].public_key,
-                                     &fr->client_list[j].assoc6.ip_port, callback, userdata);
-            }
+            const Client_data *const client = &fr->client_list[j];
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc4, callback, userdata);
+            entries += dht_save_gather_friend_client(dht, i, client->public_key, &client->assoc6, callback, userdata);
         }
     }
 
+    const uint32_t num_saved_friends = min_u32(DHT_FAKE_FRIEND_NUMBER, dht->num_friends);
+
     for (uint32_t i = 0; i < dht->loaded_num_nodes && entries < MAX_SAVED_DHT_NODES; ++i) {
-        dht_save_gather_node(gathered, &entries, dht->loaded_nodes_list[i].public_key,
-                             &dht->loaded_nodes_list[i].ip_port, callback, userdata);
+        /* check for duplicate */
+        if (node_in_dht_lists(dht, num_saved_friends, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        /* growing self dedup */
+        if (node_in_list(dht->loaded_nodes_list, i, &dht->loaded_nodes_list[i])) {
+            continue;
+        }
+
+        callback(dht->loaded_nodes_list[i].public_key, &dht->loaded_nodes_list[i].ip_port, userdata);
+        ++entries;
     }
 }
 
