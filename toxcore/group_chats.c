@@ -4174,10 +4174,10 @@ static int handle_gc_topic(const GC_Session *c, GC_Chat *chat, const GC_Peer *pe
 
 /** @brief Handles a key exchange packet.
  *
- * Return 0 if packet is handled correctly.
- * Return -1 if length is invalid.
- * Return -2 if we fail to create a new session keypair.
- * Return -3 if response packet fails to send.
+ * @retval 0 if packet is handled correctly.
+ * @retval -1 if length is invalid.
+ * @retval -2 if we failed to create a new session shared key.
+ * @retval -3 if response packet fails to send.
  */
 non_null()
 static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, const uint8_t *data, uint16_t length)
@@ -4198,7 +4198,10 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         }
 
         // now that we have response we can compute our new shared key and begin using it
-        gcc_make_session_shared_key(gconn, sender_public_session_key);
+        if (!gcc_make_session_shared_key(gconn, sender_public_session_key)) {
+            LOGGER_WARNING(chat->log, "failed generating session shared key with peer %u", gconn->public_key_hash);
+            return -2;
+        }
 
         gconn->pending_key_rotation_request = false;
 
@@ -4213,12 +4216,20 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
     uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_pk[ENC_PUBLIC_KEY_SIZE];
     uint8_t new_session_sk[ENC_SECRET_KEY_SIZE];
+    uint8_t new_session_shared_key[CRYPTO_SHARED_KEY_SIZE];
 
     net_pack_bool(&response[0], true);
 
     crypto_memlock(new_session_sk, sizeof(new_session_sk));
 
     create_gc_session_keypair(chat->log, chat->rng, new_session_pk, new_session_sk);
+
+    // equivalent to gcc_make_session_shared_key()
+    if (encrypt_precompute(sender_public_session_key, new_session_sk, new_session_shared_key) != 0) {
+        crypto_memzero(new_session_sk, sizeof(new_session_sk));
+        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+        return -2;
+    }
 
     memcpy(response + 1, new_session_pk, ENC_PUBLIC_KEY_SIZE);
 
@@ -4231,14 +4242,14 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         return -3;
     }
 
-    // save new keys and compute new shared key AFTER sending response packet with old key
+    // save new keys AFTER sending response packet with old key
     memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
     memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
-
-    gcc_make_session_shared_key(gconn, sender_public_session_key);
+    memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
 
     crypto_memzero(new_session_sk, sizeof(new_session_sk));
     crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+    crypto_memzero(new_session_shared_key, sizeof(new_session_shared_key));
 
     gconn->last_key_rotation = mono_time_get(chat->mono_time);
 
@@ -5928,7 +5939,9 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        return -1;
+    }
 
     const uint8_t *sig_pk = data + ENC_PUBLIC_KEY_SIZE;
 
@@ -6095,7 +6108,11 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
 
     const uint8_t *sender_session_pk = data;
 
-    gcc_make_session_shared_key(gconn, sender_session_pk);
+    if (!gcc_make_session_shared_key(gconn, sender_session_pk)) {
+        LOGGER_WARNING(chat->log, "Session shared key generation failed.");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
+        return -1;
+    }
 
     if (!validate_sig_pk(get_enc_key(gconn->addr.public_key), public_sig_key)) {
         LOGGER_ERROR(chat->log, "Signature key did not match encryption key.");
@@ -6110,8 +6127,8 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
     set_sig_pk(gconn->addr.public_key, public_sig_key);
 
     if (join_type == HJ_PUBLIC && !is_public_chat(chat)) {
-        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         LOGGER_DEBUG(chat->log, "Ignoring invalid invite request");
+        gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         return -1;
     }
 

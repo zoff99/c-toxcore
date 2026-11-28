@@ -123,9 +123,11 @@ void gcc_resend_packets(const GC_Chat *chat, GC_Connection *gconn);
  *
  * Puts the result in the shared session key buffer for `gconn`, which must have room for
  * CRYPTO_SHARED_KEY_SIZE bytes. This resulting shared key should be treated as a secret key.
+ *
+ * @return True on success.
  */
 non_null()
-void gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
+bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk);
 
 /** @brief Return true if we have a direct connection with `gconn`. */
 non_null()
