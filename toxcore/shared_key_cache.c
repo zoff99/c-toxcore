@@ -62,6 +62,7 @@ Shared_Key_Cache *shared_key_cache_new(const Mono_Time *time, const uint8_t *sel
     }
 
     res->self_secret_key = self_secret_key;
+    res->timeout = timeout;
     res->time = time;
     res->keys_per_slot = keys_per_slot;
     // We take one byte from the public key for each bucket and store keys_per_slot elements there
@@ -122,8 +123,7 @@ const uint8_t *shared_key_cache_lookup(Shared_Key_Cache *cache, const uint8_t pu
             continue;
         }
 
-        const bool timed_out = (bucket_start[i].time_last_requested + cache->timeout) < cur_time;
-        if (timed_out) {
+        if (mono_time_is_timeout(cache->time, bucket_start[i].time_last_requested, cache->timeout)) {
             shared_key_set_empty(&bucket_start[i]);
         }
     }
