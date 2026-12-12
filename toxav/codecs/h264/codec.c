@@ -1399,6 +1399,19 @@ void decode_frame_h264(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_
         return;
     }
 
+    if (vc->vcb_h264_pts != NULL) {
+        uint64_t pts_h264_for_client = 0;
+        if (header_v3->frame_record_timestamp > 0) {
+            pts_h264_for_client = header_v3->frame_record_timestamp;
+        }
+
+        // call callback function to give H264 buffer directly to the client
+        vc->vcb_h264_pts(vc->av, vc->friend_number, p->data, full_data_len, vc->vcb_h264_pts_user_data, pts_h264_for_client);
+
+        free(p);
+        p = NULL;
+        return;
+    }
 
     if (vc->vcb_h264 != NULL) {
         // call callback function to give H264 buffer directly to the client

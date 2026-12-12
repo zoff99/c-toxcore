@@ -149,6 +149,9 @@ VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t f
     vc->vcb_h264 = av->vcb_h264;
     vc->vcb_h264_user_data = av->vcb_h264_user_data;
 
+    vc->vcb_h264_pts = av->vcb_h264_pts;
+    vc->vcb_h264_pts_user_data = av->vcb_h264_pts_user_data;
+
     // set pts callback
     vc->vcb_pts = av->vcb_pts;
     vc->vcb_pts_user_data = av->vcb_pts_user_data;

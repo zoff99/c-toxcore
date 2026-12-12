@@ -18479,8 +18479,6 @@ void toxav_callback_video_receive_frame_pts(ToxAV *av, toxav_video_receive_frame
 
 
 
-
-
 typedef void toxav_video_receive_frame_h264_cb(ToxAV *av, uint32_t friend_number,
         const uint8_t *buf, const uint32_t buf_size, void *user_data);
 
@@ -18490,6 +18488,18 @@ typedef void toxav_video_receive_frame_h264_cb(ToxAV *av, uint32_t friend_number
  *
  */
 void toxav_callback_video_receive_frame_h264(ToxAV *av, toxav_video_receive_frame_h264_cb *callback, void *user_data);
+
+
+
+typedef void toxav_video_receive_frame_h264_pts_cb(ToxAV *av, uint32_t friend_number,
+        const uint8_t *buf, const uint32_t buf_size, void *user_data, uint64_t pts);
+
+
+/**
+ * Set the callback for the `video_receive_frame_h264_pts` event. Pass NULL to unset.
+ *
+ */
+void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_frame_h264_pts_cb *callback, void *user_data);
 
 
 /**
@@ -19008,6 +19018,8 @@ typedef struct VCSession_s {
     void *vcb_pts_user_data;
     toxav_video_receive_frame_h264_cb *vcb_h264;
     void *vcb_h264_user_data;
+    toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
+    void *vcb_h264_pts_user_data;
 
     pthread_mutex_t queue_mutex[1];
 } VCSession;
@@ -19306,6 +19318,8 @@ struct ToxAV {
     void *vcb_pts_user_data;
     toxav_video_receive_frame_h264_cb *vcb_h264;
     void *vcb_h264_user_data;
+    toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
+    void *vcb_h264_pts_user_data;
     /* Bit rate control callback */
     toxav_bit_rate_status_cb *bcb;
     void *bcb_user_data;
@@ -81544,6 +81558,13 @@ void toxav_callback_video_receive_frame_h264(ToxAV *av, toxav_video_receive_fram
     pthread_mutex_unlock(av->mutex);
 }
 
+void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_frame_h264_pts_cb *callback, void *user_data)
+{
+    pthread_mutex_lock(av->mutex);
+    av->vcb_h264_pts = callback;
+    av->vcb_h264_pts_user_data = user_data;
+    pthread_mutex_unlock(av->mutex);
+}
 
 /*******************************************************************************
  *
@@ -84109,6 +84130,9 @@ VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t f
     vc->vcb_h264 = av->vcb_h264;
     vc->vcb_h264_user_data = av->vcb_h264_user_data;
 
+    vc->vcb_h264_pts = av->vcb_h264_pts;
+    vc->vcb_h264_pts_user_data = av->vcb_h264_pts_user_data;
+
     // set pts callback
     vc->vcb_pts = av->vcb_pts;
     vc->vcb_pts_user_data = av->vcb_pts_user_data;
@@ -86441,6 +86465,19 @@ void decode_frame_h264(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_
         return;
     }
 
+    if (vc->vcb_h264_pts != NULL) {
+        uint64_t pts_h264_for_client = 0;
+        if (header_v3->frame_record_timestamp > 0) {
+            pts_h264_for_client = header_v3->frame_record_timestamp;
+        }
+
+        // call callback function to give H264 buffer directly to the client
+        vc->vcb_h264_pts(vc->av, vc->friend_number, p->data, full_data_len, vc->vcb_h264_pts_user_data, pts_h264_for_client);
+
+        free(p);
+        p = NULL;
+        return;
+    }
 
     if (vc->vcb_h264 != NULL) {
         // call callback function to give H264 buffer directly to the client

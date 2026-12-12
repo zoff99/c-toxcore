@@ -301,6 +301,8 @@ typedef struct VCSession_s {
     void *vcb_pts_user_data;
     toxav_video_receive_frame_h264_cb *vcb_h264;
     void *vcb_h264_user_data;
+    toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
+    void *vcb_h264_pts_user_data;
 
     pthread_mutex_t queue_mutex[1];
 } VCSession;
