@@ -1,4 +1,15 @@
-
+/*
+ * 0003_toxav_h264_pts_callback_test.c
+ *
+ * Based on 0002_toxav_h264_callback_test.c, but it registers the new
+ * "video_receive_frame_h264_pts" callback (added in commit 9f4954b8)
+ * instead of the plain "video_receive_frame_h264" callback, so the
+ * new H264-with-PTS code path in decode_frame_h264() is exercised.
+ *
+ * Two local tox instances call each other and send video. Run this
+ * test with AddressSanitizer (see .github/workflows/custom_tests_asan.yml)
+ * to also catch memory leaks and crashes.
+ */
 
 #define _GNU_SOURCE
 
@@ -66,6 +77,13 @@ uint64_t last_vframe_recv_ts = 0;
 uint64_t last_vframe_recv_pts = 0;
 uint64_t last_aframe_recv_ts = 0;
 uint64_t last_aframe_recv_pts = 0;
+
+// ---- H264 PTS callback bookkeeping ----
+// Written by the toxav video iterate thread, read by main() only after
+// all threads were joined, so no extra locking is needed here.
+_Atomic long h264_pts_frames_rvcd = 0; // frames delivered to the H264 PTS callback
+uint64_t h264_pts_first = 0;           // PTS of the first H264 frame (0 = none yet)
+uint64_t h264_pts_last = 0;            // PTS of the most recent H264 frame
 
 struct Node1 {
     char *ip;
@@ -565,14 +583,23 @@ static void t_toxav_receive_video_frame_cb(ToxAV *av, uint32_t friend_number,
 {
 }
 
-static void t_toxav_receive_video_frame_h264_cb(ToxAV *av, uint32_t friend_number,
-        const uint8_t *buf, const uint32_t buf_size, void *user_data) 
+static void t_toxav_receive_video_frame_h264_pts_cb(ToxAV *av, uint32_t friend_number,
+        const uint8_t *buf, const uint32_t buf_size, void *user_data, uint64_t pts)
 {
     av;
     uint8_t* unum = (uint8_t *)user_data;
     uint8_t num = *unum;
-//    dbg(9, "[%d]:t_toxav_receive_video_frame_h264_cb\n", num);
+
     v_frames_rvcd++;
+    h264_pts_frames_rvcd++;
+
+    // Remember the first and the latest PTS so main() can print them.
+    if (h264_pts_first == 0)
+    {
+        h264_pts_first = pts;
+    }
+
+    h264_pts_last = pts;
 }
 
 static void t_toxav_receive_video_frame_pts_cb(ToxAV *av, uint32_t friend_number,
@@ -672,7 +699,9 @@ static void set_cb(Tox *tox1, Tox *tox2, ToxAV *tox1av, ToxAV *tox2av)
     toxav_callback_bit_rate_status(tox1av, t_toxav_bit_rate_status_cb, (void *)&s_num1);
     toxav_callback_video_receive_frame(tox1av, t_toxav_receive_video_frame_cb, (void *)&s_num1);
     toxav_callback_video_receive_frame_pts(tox1av, t_toxav_receive_video_frame_pts_cb, (void *)&s_num1);
-    toxav_callback_video_receive_frame_h264(tox1av, t_toxav_receive_video_frame_h264_cb, (void *)&s_num1);
+    // HINT: only the PTS variant is registered, so every H264 frame
+    //       must be delivered through the new PTS callback branch.
+    toxav_callback_video_receive_frame_h264_pts(tox1av, t_toxav_receive_video_frame_h264_pts_cb, (void *)&s_num1);
     toxav_callback_audio_receive_frame(tox1av, t_toxav_receive_audio_frame_cb, (void *)&s_num1);
     toxav_callback_audio_receive_frame_pts(tox1av, t_toxav_receive_audio_frame_pts_cb, (void *)&s_num1);
     toxav_callback_call_comm(tox1av, t_toxav_call_comm_cb, (void *)&s_num1);
@@ -691,7 +720,7 @@ static void set_cb(Tox *tox1, Tox *tox2, ToxAV *tox1av, ToxAV *tox2av)
     toxav_callback_bit_rate_status(tox2av, t_toxav_bit_rate_status_cb, (void *)&s_num2);
     toxav_callback_video_receive_frame(tox2av, t_toxav_receive_video_frame_cb, (void *)&s_num2);
     toxav_callback_video_receive_frame_pts(tox2av, t_toxav_receive_video_frame_pts_cb, (void *)&s_num2);
-    toxav_callback_video_receive_frame_h264(tox2av, t_toxav_receive_video_frame_h264_cb, (void *)&s_num2);
+    toxav_callback_video_receive_frame_h264_pts(tox2av, t_toxav_receive_video_frame_h264_pts_cb, (void *)&s_num2);
     toxav_callback_audio_receive_frame(tox2av, t_toxav_receive_audio_frame_cb, (void *)&s_num2);
     toxav_callback_audio_receive_frame_pts(tox2av, t_toxav_receive_audio_frame_pts_cb, (void *)&s_num2);
     toxav_callback_call_comm(tox2av, t_toxav_call_comm_cb, (void *)&s_num2);
