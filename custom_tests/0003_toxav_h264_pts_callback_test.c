@@ -84,6 +84,9 @@ uint64_t last_aframe_recv_pts = 0;
 _Atomic long h264_pts_frames_rvcd = 0; // frames delivered to the H264 PTS callback
 uint64_t h264_pts_first = 0;           // PTS of the first H264 frame (0 = none yet)
 uint64_t h264_pts_last = 0;            // PTS of the most recent H264 frame
+_Atomic long h264_pts_bad_buffer = 0;  // callback got a NULL buffer or size 0
+_Atomic long h264_pts_bad_pts = 0;     // callback got a PTS of 0 or far off the clock
+_Atomic long h264_pts_backwards = 0;   // PTS was smaller than the previous PTS
 
 struct Node1 {
     char *ip;
@@ -592,6 +595,49 @@ static void t_toxav_receive_video_frame_h264_pts_cb(ToxAV *av, uint32_t friend_n
 
     v_frames_rvcd++;
     h264_pts_frames_rvcd++;
+
+    // The buffer must always carry data.
+    if ((buf == NULL) || (buf_size == 0))
+    {
+        h264_pts_bad_buffer++;
+        dbg(0, "[%d]:h264 pts callback: bad buffer (size=%u)\n", num, buf_size);
+        return;
+    }
+
+    // The sender always stamps a record timestamp, so PTS must not be 0.
+    if (pts == 0)
+    {
+        h264_pts_bad_pts++;
+        dbg(0, "[%d]:h264 pts callback: PTS is zero\n", num);
+    }
+
+    // Both instances share the same monotonic clock. The sender stamps
+    // "now + 300 ms", so a sane PTS is never more than 60 s away from now.
+    uint64_t now_ms = current_time_monotonic_default2();
+    uint64_t diff_ms = 0;
+
+    if (pts > now_ms)
+    {
+        diff_ms = pts - now_ms;
+    }
+    else
+    {
+        diff_ms = now_ms - pts;
+    }
+
+    if (diff_ms > 60000)
+    {
+        h264_pts_bad_pts++;
+        dbg(0, "[%d]:h264 pts callback: PTS far off clock (%lu)\n", num, pts);
+    }
+
+    // Frame timestamps must never go backwards.
+    if ((h264_pts_last != 0) && (pts < h264_pts_last))
+    {
+        h264_pts_backwards++;
+        dbg(0, "[%d]:h264 pts callback: PTS went backwards (%lu -> %lu)\n",
+            num, h264_pts_last, pts);
+    }
 
     // Remember the first and the latest PTS so main() can print them.
     if (h264_pts_first == 0)
@@ -1311,8 +1357,48 @@ int main(void)
     dbg(9, "a_frames_rvcd: %ld v_frames_rvcd: %ld a_frames_sent: %ld v_frames_sent: %ld\n",
         a_frames_rvcd, v_frames_rvcd, a_frames_sent, v_frames_sent);
     dbg(9, "===============================================\n");
+    dbg(9, "h264_pts_frames_rvcd: %ld (first PTS: %lu, last PTS: %lu)\n",
+        h264_pts_frames_rvcd, h264_pts_first, h264_pts_last);
+    dbg(9, "h264_pts_bad_buffer: %ld h264_pts_bad_pts: %ld h264_pts_backwards: %ld\n",
+        h264_pts_bad_buffer, h264_pts_bad_pts, h264_pts_backwards);
+    dbg(9, "===============================================\n");
     dbg(9, "\n");
     dbg(9, "\n");
+
+    // ---- decide if the test passed ----
+    int test_failed = 0;
+
+    // The new PTS branch must have delivered at least a few frames.
+    if (h264_pts_frames_rvcd < 5)
+    {
+        dbg(0, "FAIL: too few H264 frames reached the PTS callback\n");
+        test_failed = 1;
+    }
+
+    if (h264_pts_bad_buffer > 0)
+    {
+        dbg(0, "FAIL: H264 PTS callback got bad buffers\n");
+        test_failed = 1;
+    }
+
+    if (h264_pts_bad_pts > 0)
+    {
+        dbg(0, "FAIL: H264 PTS callback got bad PTS values\n");
+        test_failed = 1;
+    }
+
+    if (h264_pts_backwards > 0)
+    {
+        dbg(0, "FAIL: H264 PTS values went backwards\n");
+        test_failed = 1;
+    }
+
+    if (test_failed != 0)
+    {
+        dbg(0, "--FAIL--\n");
+        fclose(logfile);
+        return 1;
+    }
 
     dbg(9, "--END--\n");
     fclose(logfile);
