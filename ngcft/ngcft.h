@@ -30,8 +30,8 @@
  *   is refused (it would deadlock); it logs and returns instead.
  * - After kill() returns, the pointer is dangling. Make sure no thread
  *   uses it anymore (that is the one thing no C library can guard).
- * - The library never reads a clock itself. Time only advances when you
- *   call ngcft_iterate() with a time delta. No threads are created.
+ * - Time is measured internally from a monotonic millisecond clock;
+ *   just call ngcft_iterate() regularly. No threads are created.
  *
  * Requires: C99, POSIX threads (pthread), and the tox.h of the fork above.
  */
@@ -168,10 +168,11 @@ bool ngcft_stop(
     NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint8_t transfer_id, uint8_t reason);
 
-/* The clock port. Call every 10-50 ms with the elapsed seconds since
- * the previous call. Drives retries, retransmits, timeouts and pulls
- * new chunks from your send_data_cb. No internal time source exists. */
-void ngcft_iterate(NGCFT *ft, Tox *tox, float time_delta);
+/* The clock port. Call every 10-50 ms (e.g. right after tox_iterate).
+ * Elapsed time is measured internally from a monotonic millisecond
+ * clock. Drives retries, retransmits, timeouts and pulls new chunks
+ * from your send_data_cb. */
+void ngcft_iterate(NGCFT *ft, Tox *tox);
 
 /* ------------------------------------------------------------------ */
 /* The "feed" port. This function has EXACTLY the signature of         */

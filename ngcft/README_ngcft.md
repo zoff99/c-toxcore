@@ -99,11 +99,12 @@ ngcft_stop(ft, tox, group_number, peer_id, tf, app_reason_byte);
 
 ```c
 tox_iterate(tox, app);
-ngcft_iterate(ft, tox, dt);   /* dt = elapsed SECONDS since last call, 10-50ms cadence */
+ngcft_iterate(ft, tox);   /* measures time internally, 10-50ms cadence */
 ```
 
 That's it. The library creates no threads and reads no clock itself; all
-timing comes from your `dt`. See `example_ngcft.c` for a full skeleton.
+timing is measured internally from a monotonic millisecond clock.
+See `example_ngcft.c` for a full skeleton.
 
 ## The ports (same mental model as the ft1 blueprint)
 
@@ -114,7 +115,7 @@ timing comes from your `dt`. See `example_ngcft.c` for a full skeleton.
  3 OUT     on_recv_data(tf, offset, buf, n)       <--- box gives, you MUST take
  4 STOP    ngcft_stop(tf, reason)                ---> box
            on_ended(tf, reason)                   <--- box (both sides, all outcomes)
- 5 CLOCK   ngcft_iterate(ft, tox, dt)            ---> box
+ 5 CLOCK   ngcft_iterate(ft, tox)                ---> box
 ```
 
 Unlike the original ft1, port 4 really exists: every transfer ends with an

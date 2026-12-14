@@ -23,12 +23,42 @@
  *   - No assert(), no abort(): bad input is logged and ignored.
  */
 
+/* Feature-test macros must precede every system header so that
+ * clock_gettime() and CLOCK_MONOTONIC are visible in strict C99 mode.
+ * Skip the define when the build already chose its own feature set. */
+#if !defined(_POSIX_C_SOURCE) && !defined(_GNU_SOURCE) && !defined(_XOPEN_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "ngcft.h"
 
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <time.h>
+#endif
+
+/* Monotonic millisecond counter: never goes backwards and is not
+ * affected by wall-clock changes (NTP, user setting the date, ...).
+ * POSIX: CLOCK_MONOTONIC (Linux, BSD, macOS 10.12+).
+ * Windows: GetTickCount64 (Vista+). */
+static uint64_t ngcft_current_time_monotonic(void)
+{
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    struct timespec clock_mono;
+    clock_gettime(CLOCK_MONOTONIC, &clock_mono);
+    return 1000ULL * (uint64_t)clock_mono.tv_sec
+           + (uint64_t)(clock_mono.tv_nsec / 1000000L);
+#endif
+}
 
 /* ================================================================== */
 /* 1. constants, logging, helpers                                      */
@@ -212,6 +242,7 @@ struct NGCFT
     pthread_t callback_thread;  /* who is running user code right now */
 
     float now;                  /* virtual clock, seconds (iterate only) */
+    uint64_t last_clock_ms;     /* last monotonic reading, milliseconds */
     NGCFT_Options options;
     uint32_t next_generation;
 
@@ -1399,20 +1430,25 @@ static void ngcft_iterate_send_transfer(NGCFT *ft, Tox *tox, ngcft_peer *peer,
     }
 }
 
-static void ngcft_iterate_locked(NGCFT *ft, Tox *tox, float time_delta)
+static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
 {
     if (tox == NULL)
     {
         return;
     }
 
-    /* Clamp: negative time would break timers, huge jumps (debugger
-     * pause) would kill every transfer at once. */
-    if (time_delta < 0.0f)
-    {
-        time_delta = 0.0f;
-    }
+    /* Measure the elapsed time ourselves from a monotonic millisecond
+     * clock, so callers never have to do clock bookkeeping. The clock
+     * cannot go backwards, so the delta is never negative. */
+    uint64_t now_ms = ngcft_current_time_monotonic();
+    uint64_t elapsed_ms = now_ms - ft->last_clock_ms;
+    ft->last_clock_ms = now_ms;
 
+    float time_delta = (float)elapsed_ms / 1000.0f;
+
+    /* Cap one step (e.g. after a debugger pause or system suspend) so
+     * timers expire gradually instead of killing every transfer at
+     * once. The next iterate continues from where we left off. */
     if (time_delta > 1.0f)
     {
         time_delta = 1.0f;
@@ -1687,6 +1723,7 @@ NGCFT *ngcft_new(const NGCFT_Options *options)
     }
 
     ft->next_generation = 1;
+    ft->last_clock_ms = ngcft_current_time_monotonic();
 
     if (pthread_mutex_init(&ft->lock, NULL) != 0)
     {
@@ -2005,7 +2042,7 @@ bool ngcft_stop(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     return ok;
 }
 
-void ngcft_iterate(NGCFT *ft, Tox *tox, float time_delta)
+void ngcft_iterate(NGCFT *ft, Tox *tox)
 {
     if (!ngcft_enter(ft))
     {
@@ -2013,7 +2050,7 @@ void ngcft_iterate(NGCFT *ft, Tox *tox, float time_delta)
     }
 
     pthread_mutex_lock(&ft->lock);
-    ngcft_iterate_locked(ft, tox, time_delta);
+    ngcft_iterate_locked(ft, tox);
     pthread_mutex_unlock(&ft->lock);
     ngcft_dispatch_events(ft);
     ngcft_leave(ft);

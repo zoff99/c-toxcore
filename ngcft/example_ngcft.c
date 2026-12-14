@@ -239,22 +239,13 @@ int main(void)
      *                DEMO_FILE_KIND, id, 4, DEMO_FILE_SIZE, &tf);
      * ... */
 
-    /* STEP 5: the main loop. Drive BOTH clocks: tox_iterate() and
-     * ngcft_iterate() with the elapsed seconds. 10-50 ms is fine. */
-    struct timespec prev;
-    clock_gettime(CLOCK_MONOTONIC, &prev);
-
+    /* STEP 5: the main loop. Call tox_iterate() and ngcft_iterate()
+     * back to back, every 10-50 ms. ngcft measures elapsed time itself
+     * from a monotonic clock - no delta bookkeeping for you to do. */
     for (;;)
     {
         tox_iterate(app.tox, &app);
-
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        float dt = (float)(now.tv_sec - prev.tv_sec)
-                 + (float)(now.tv_nsec - prev.tv_nsec) / 1e9f;
-        prev = now;
-
-        ngcft_iterate(app.ft, app.tox, dt);
+        ngcft_iterate(app.ft, app.tox);
 
         uint32_t interval = tox_iteration_interval(app.tox);
         struct timespec sleep_ts;
