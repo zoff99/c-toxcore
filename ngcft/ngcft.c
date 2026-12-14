@@ -1438,10 +1438,22 @@ static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
     }
 
     /* Measure the elapsed time ourselves from a monotonic millisecond
-     * clock, so callers never have to do clock bookkeeping. The clock
-     * cannot go backwards, so the delta is never negative. */
+     * clock, so callers never have to do clock bookkeeping.
+     *
+     * Rollover safety: unsigned subtraction would stay correct even
+     * across a counter wrap (now - last then gives the small true
+     * difference). We still guard the backwards case explicitly: if a
+     * reading is ever lower than the previous one (wrap instant, or a
+     * platform clock that steps backwards), treat it as "no time
+     * passed" and resync, so timers never see a huge bogus delta. */
     uint64_t now_ms = ngcft_current_time_monotonic();
-    uint64_t elapsed_ms = now_ms - ft->last_clock_ms;
+    uint64_t elapsed_ms = 0;
+
+    if (now_ms >= ft->last_clock_ms)
+    {
+        elapsed_ms = now_ms - ft->last_clock_ms;
+    }
+
     ft->last_clock_ms = now_ms;
 
     float time_delta = (float)elapsed_ms / 1000.0f;
