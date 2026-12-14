@@ -17027,6 +17027,12 @@ void mid_print_peer_table(MidState *s, const uint8_t chat_id[TOX_GROUP_CHAT_ID_S
  *   uses it anymore (that is the one thing no C library can guard).
  * - Time is measured internally from a monotonic millisecond clock;
  *   just call ngcft_iterate() regularly. No threads are created.
+ * - SECURITY: every transfer is bound to the group's chat id and the
+ *   peer's public key, never to the reusable (group number, peer id)
+ *   slots alone. If a group is deleted and its number reused, or a
+ *   peer leaves and another peer takes its peer id, the old transfers
+ *   end with NGCFT_END_PEER_LOST. No byte of an old transfer can ever
+ *   be sent to, or accepted from, a different identity.
  *
  * Requires: C99, POSIX threads (pthread), and the tox.h of the fork above.
  */
@@ -17085,7 +17091,9 @@ typedef enum NGCFT_End_Reason
     NGCFT_END_STOPPED_LOCAL,   /* you called ngcft_stop() */
     NGCFT_END_STOPPED_REMOTE,  /* the peer sent a STOP packet */
     NGCFT_END_TIMEOUT,         /* retries or silence gave up */
-    NGCFT_END_DENIED           /* peer refused our INIT (offer) */
+    NGCFT_END_DENIED,          /* peer refused our INIT (offer) */
+    NGCFT_END_PEER_LOST        /* group/peer gone, or slot reused by
+                                * a different identity (security) */
 } NGCFT_End_Reason;
 
 /* Tuning. Pass NULL to ngcft_new() for the defaults in comments. */
@@ -99652,8 +99660,10 @@ typedef struct ngcft_recv_transfer
 typedef struct ngcft_peer
 {
     struct ngcft_peer *next;
-    uint32_t group_number;
-    uint32_t peer_id;
+    uint32_t group_number;      /* routing slot (REUSABLE, not an identity) */
+    uint32_t peer_id;           /* routing slot (REUSABLE, not an identity) */
+    uint8_t chat_id[TOX_GROUP_CHAT_ID_SIZE];   /* stable group identity */
+    uint8_t public_key[TOX_PUBLIC_KEY_SIZE];   /* stable peer identity */
     ngcft_send_transfer *sends;
     ngcft_recv_transfer *recvs;
     uint8_t next_transfer_id;  /* rotation hint for id allocation */
@@ -100020,29 +100030,87 @@ static void ngcft_send_stop_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
 /* 5. lookup / alloc / free helpers (WITH the lock)                    */
 /* ================================================================== */
 
-static ngcft_peer *ngcft_find_peer(NGCFT *ft, uint32_t g, uint32_t p)
+/* Resolve the STABLE identity behind a (group, peer) slot pair: the
+ * group chat id and the peer's public key. Group numbers and peer ids
+ * are reusable slots - after a group is deleted or a peer leaves, the
+ * same numbers can belong to somebody completely different. Returns
+ * false when the group or the peer does not exist (any more). */
+static bool ngcft_resolve_identity(Tox *tox, uint32_t g, uint32_t p,
+                                   uint8_t *chat_id, uint8_t *public_key)
 {
+    Tox_Err_Group_State_Queries cerr;
+
+    if (!tox_group_get_chat_id(tox, g, chat_id, &cerr))
+    {
+        return false;
+    }
+
+    Tox_Err_Group_Peer_Query perr;
+
+    if (!tox_group_peer_get_public_key(tox, g, p, public_key, &perr))
+    {
+        return false;
+    }
+
+    return true;
+}
+
+/* Find the peer for a slot pair ONLY if the slot still belongs to the
+ * identity the peer was bound to. A reused slot never matches. */
+static ngcft_peer *ngcft_find_peer(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p)
+{
+    uint8_t chat_id[TOX_GROUP_CHAT_ID_SIZE];
+    uint8_t public_key[TOX_PUBLIC_KEY_SIZE];
+    bool resolved = ngcft_resolve_identity(tox, g, p, chat_id, public_key);
+
     for (ngcft_peer *it = ft->peers; it != NULL; it = it->next)
     {
         if (it->group_number == g && it->peer_id == p)
         {
-            return it;
+            if (!resolved)
+            {
+                return NULL;    /* the slot is dead */
+            }
+
+            if (memcmp(it->chat_id, chat_id, TOX_GROUP_CHAT_ID_SIZE) == 0
+                && memcmp(it->public_key, public_key, TOX_PUBLIC_KEY_SIZE) == 0)
+            {
+                return it;
+            }
+
+            /* slot reused by a DIFFERENT group or peer: not ours */
         }
     }
 
     return NULL;
 }
 
-static ngcft_peer *ngcft_get_peer(NGCFT *ft, uint32_t g, uint32_t p)
+/* Look a peer up by its STABLE identity, or create it. If the same
+ * identity reconnects through a new slot pair, only the routing is
+ * updated - the transfers legitimately belong to the same peer. */
+static ngcft_peer *ngcft_get_peer(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p)
 {
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    uint8_t chat_id[TOX_GROUP_CHAT_ID_SIZE];
+    uint8_t public_key[TOX_PUBLIC_KEY_SIZE];
 
-    if (peer != NULL)
+    if (!ngcft_resolve_identity(tox, g, p, chat_id, public_key))
     {
-        return peer;
+        NGCFT_LOG("get_peer: group or peer does not exist\n");
+        return NULL;
     }
 
-    peer = (ngcft_peer *)calloc(1, sizeof(ngcft_peer));
+    for (ngcft_peer *it = ft->peers; it != NULL; it = it->next)
+    {
+        if (memcmp(it->chat_id, chat_id, TOX_GROUP_CHAT_ID_SIZE) == 0
+            && memcmp(it->public_key, public_key, TOX_PUBLIC_KEY_SIZE) == 0)
+        {
+            it->group_number = g;
+            it->peer_id = p;
+            return it;
+        }
+    }
+
+    ngcft_peer *peer = (ngcft_peer *)calloc(1, sizeof(ngcft_peer));
 
     if (peer == NULL)
     {
@@ -100052,6 +100120,8 @@ static ngcft_peer *ngcft_get_peer(NGCFT *ft, uint32_t g, uint32_t p)
 
     peer->group_number = g;
     peer->peer_id = p;
+    memcpy(peer->chat_id, chat_id, TOX_GROUP_CHAT_ID_SIZE);
+    memcpy(peer->public_key, public_key, TOX_PUBLIC_KEY_SIZE);
     peer->next = ft->peers;
     ft->peers = peer;
     return peer;
@@ -100274,7 +100344,7 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    ngcft_peer *peer = ngcft_get_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_get_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100364,7 +100434,7 @@ static void ngcft_handle_init_ack(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100391,7 +100461,7 @@ static void ngcft_handle_init_deny(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100514,7 +100584,7 @@ static void ngcft_handle_data(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100596,7 +100666,7 @@ static void ngcft_handle_data_ack(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100689,7 +100759,7 @@ static void ngcft_handle_stop(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     }
 
     uint8_t tf = data[0];
-    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, tox, g, p);
 
     if (peer == NULL)
     {
@@ -100903,6 +100973,36 @@ static void ngcft_iterate_send_transfer(NGCFT *ft, Tox *tox, ngcft_peer *peer,
     }
 }
 
+/* End every transfer of a peer whose identity was lost: the group
+ * was deleted, the peer left, or the slot pair was reused by a
+ * different identity. Then unlink and free the peer. */
+static void ngcft_kill_peer(NGCFT *ft, Tox *tox, ngcft_peer *peer)
+{
+    while (peer->sends != NULL)
+    {
+        ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                            peer->sends->transfer_id, NGCFT_END_PEER_LOST);
+        ngcft_free_send(peer, peer->sends);
+    }
+
+    while (peer->recvs != NULL)
+    {
+        ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                            peer->recvs->transfer_id, NGCFT_END_PEER_LOST);
+        ngcft_free_recv(peer, peer->recvs);
+    }
+
+    ngcft_peer **link = &ft->peers;
+
+    while (*link != peer)
+    {
+        link = &(*link)->next;
+    }
+
+    *link = peer->next;
+    free(peer);
+}
+
 static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
 {
     if (tox == NULL)
@@ -100941,9 +101041,38 @@ static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
 
     ft->now += time_delta;
 
-    for (ngcft_peer *peer = ft->peers; peer != NULL; peer = peer->next)
+    ngcft_peer *peer = ft->peers;
+
+    while (peer != NULL)
     {
         /* Capture next BEFORE the body: the body may free the node. */
+        ngcft_peer *next_peer = peer->next;
+
+        /* SECURITY: revalidate that this slot pair still belongs to
+         * the identity the transfers were bound to. If the group or
+         * peer is gone, or the slots were reused by someone else, end
+         * every transfer here - never send to or accept data for a
+         * different identity. */
+        uint8_t chat_id[TOX_GROUP_CHAT_ID_SIZE];
+        uint8_t public_key[TOX_PUBLIC_KEY_SIZE];
+        bool identity_ok =
+            ngcft_resolve_identity(tox, peer->group_number, peer->peer_id,
+                                   chat_id, public_key);
+
+        if (identity_ok)
+        {
+            identity_ok =
+                memcmp(peer->chat_id, chat_id, TOX_GROUP_CHAT_ID_SIZE) == 0
+                && memcmp(peer->public_key, public_key, TOX_PUBLIC_KEY_SIZE) == 0;
+        }
+
+        if (!identity_ok)
+        {
+            ngcft_kill_peer(ft, tox, peer);
+            peer = next_peer;
+            continue;
+        }
+
         ngcft_send_transfer *st = peer->sends;
 
         while (st != NULL)
@@ -100991,6 +101120,8 @@ static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
 
             rt = next;
         }
+
+        peer = next_peer;
     }
 }
 
@@ -101004,7 +101135,7 @@ static void ngcft_iterate_locked(NGCFT *ft, Tox *tox)
 static void ngcft_complete_recv_init(NGCFT *ft, const ngcft_event *ev, bool accept)
 {
     pthread_mutex_lock(&ft->lock);
-    ngcft_peer *peer = ngcft_find_peer(ft, ev->group_number, ev->peer_id);
+    ngcft_peer *peer = ngcft_find_peer(ft, ev->tox, ev->group_number, ev->peer_id);
 
     if (peer != NULL)
     {
@@ -101037,7 +101168,7 @@ static void ngcft_complete_recv_init(NGCFT *ft, const ngcft_event *ev, bool acce
 static void ngcft_complete_send_data(NGCFT *ft, const ngcft_event *ev)
 {
     pthread_mutex_lock(&ft->lock);
-    ngcft_peer *peer = ngcft_find_peer(ft, ev->group_number, ev->peer_id);
+    ngcft_peer *peer = ngcft_find_peer(ft, ev->tox, ev->group_number, ev->peer_id);
 
     if (peer != NULL)
     {
@@ -101434,7 +101565,7 @@ bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
         return false;
     }
 
-    ngcft_peer *peer = ngcft_get_peer(ft, group_number, peer_id);
+    ngcft_peer *peer = ngcft_get_peer(ft, tox, group_number, peer_id);
 
     if (peer != NULL)
     {
@@ -101503,7 +101634,7 @@ bool ngcft_stop(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
 
     if (tox != NULL)
     {
-        ngcft_peer *peer = ngcft_find_peer(ft, group_number, peer_id);
+        ngcft_peer *peer = ngcft_find_peer(ft, tox, group_number, peer_id);
 
         if (peer != NULL)
         {
