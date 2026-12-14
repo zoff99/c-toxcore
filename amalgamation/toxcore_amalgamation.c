@@ -17034,12 +17034,23 @@ void mid_print_peer_table(MidState *s, const uint8_t chat_id[TOX_GROUP_CHAT_ID_S
 #ifndef NGCFT_H
 #define NGCFT_H
 
-/* In-tree (and inside the toxcore amalgamation) the tox API lives at
- * ../toxcore/tox.h; the amalgamation generator strips quoted includes.
- * Define NGCFT_STANDALONE when building this module outside the toxcore
- * tree against an installed <tox/tox.h>. */
+/* Pick the tox API header for the three places this file can live:
+ * - amalgamation: tox.h content was already concatenated above this
+ *   file (its include guard is set), so there is nothing to include;
+ *   the generator also strips quoted includes.
+ * - in-tree: "../toxcore/tox.h" exists next to the ngcft/ folder.
+ * - installed as <tox/ngcft.h>: the relative path does not exist, so
+ *   fall back to the installed <tox/tox.h>.
+ * NGCFT_STANDALONE forces the installed header explicitly. */
 #if defined(NGCFT_STANDALONE)
 #include <tox/tox.h>
+#elif defined(C_TOXCORE_TOXCORE_TOX_H)
+/* amalgamation: tox.h is already part of this translation unit */
+#elif defined(__has_include)
+#if __has_include("../toxcore/tox.h")
+#else
+#include <tox/tox.h>
+#endif
 #else
 #endif
 
@@ -101364,9 +101375,22 @@ bool ngcft_request(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     if (tox != NULL && file_id_size <= NGCFT_MAX_FILE_ID
         && (file_id != NULL || file_id_size == 0))
     {
-        ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
-                         file_id, file_id_size);
-        ok = true;
+        /* same peer check as ngcft_start: a request to an unknown or
+         * offline peer (e.g. a deleted group) must fail, not vanish */
+        Tox_Err_Group_Peer_Query qerr;
+        Tox_Connection conn =
+            tox_group_peer_get_connection_status(tox, group_number, peer_id, &qerr);
+
+        if (qerr == TOX_ERR_GROUP_PEER_QUERY_OK && conn != TOX_CONNECTION_NONE)
+        {
+            ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
+                             file_id, file_id_size);
+            ok = true;
+        }
+        else
+        {
+            NGCFT_LOG("request: peer offline or unknown\n");
+        }
     }
 
     pthread_mutex_unlock(&ft->lock);
