@@ -2,8 +2,8 @@
  *
  * ngcft custom test, user scenario: the receiver DELETES (leaves) the
  * NGC group while a file transfer is running.
- * - the sender must not crash; its transfer must end with TIMEOUT
- *   (short give_up_timeout so the test is quick)
+ * - the sender must not crash; its transfer must end with PEER_LOST
+ *   as soon as ngcft notices the group identity is gone
  * - ngcft API calls aimed at the deleted group must fail gracefully
  * - the receiver's ngcft must survive iterating with stale state
  *
@@ -95,6 +95,11 @@ static const char *reason_str(NGCFT_End_Reason r)
         case NGCFT_END_DENIED:
         {
             return "DENIED";
+        }
+
+        case NGCFT_END_PEER_LOST:
+        {
+            return "PEER_LOST";
         }
 
         default:
@@ -841,13 +846,13 @@ int main(void)
     dbg(2, "[2] tox_group_leave: ok=%d err=%d\n", (int)left, (int)errl);
     CHECK_OR_FAIL(left, "FAIL: tox_group_leave failed err=%d", (int)errl);
 
-    /* ----------- sender must time out, not crash ----------- */
-    CHECK_OR_FAIL(wait_for(&a, &b, watch_ended_a, 25, "sender transfer TIMEOUT after group delete"),
+    /* ----------- sender must end with PEER_LOST, not crash ----------- */
+    CHECK_OR_FAIL(wait_for(&a, &b, watch_ended_a, 25, "sender transfer PEER_LOST after group delete"),
                   "FAIL: sender transfer never ended after group delete");
     Slot *sa = slot_by_tf(&a, tf);
-    CHECK_OR_FAIL(sa->reason == NGCFT_END_TIMEOUT,
-                  "FAIL: sender reason=%s (expected TIMEOUT)", reason_str(sa->reason));
-    dbg(2, "sender ended with TIMEOUT as expected\n");
+    CHECK_OR_FAIL(sa->reason == NGCFT_END_PEER_LOST,
+                  "FAIL: sender reason=%s (expected PEER_LOST)", reason_str(sa->reason));
+    dbg(2, "sender ended with PEER_LOST as expected\n");
 
     /* ----------- API calls against the deleted group ----------- */
     uint8_t idx[4] = { 0xEE, 0x09, 0x09, 0x09 };
@@ -871,7 +876,7 @@ int main(void)
         pump_once(&a, &b);
     }
 
-    dbg(2, "PASS: group delete during FT survived, sender TIMEOUT, API refused\n");
+    dbg(2, "PASS: group delete during FT survived, sender PEER_LOST, API refused\n");
 
     app_cleanup(&a);
     app_cleanup(&b);

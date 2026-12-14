@@ -6,7 +6,10 @@
  * transfer state (keyed by group number + peer id + transfer id) is
  * still alive inside ngcft.
  * - the new transfer must complete and verify byte-exact
- * - the old transfer must end (timeout or completion) - never crash
+ * - the old transfer must end with PEER_LOST on BOTH sides: it must
+ *   NEVER resume in, receive from, or send to the new group, even
+ *   though the group number (and peer ids) are identical
+ * - no byte of the old file may arrive after the group was deleted
  * - old and new transfer ids must not collide
  *
  * Exit code 0 = pass, non-zero = fail. Extensive logging on stdout.
@@ -97,6 +100,11 @@ static const char *reason_str(NGCFT_End_Reason r)
         case NGCFT_END_DENIED:
         {
             return "DENIED";
+        }
+
+        case NGCFT_END_PEER_LOST:
+        {
+            return "PEER_LOST";
         }
 
         default:
@@ -860,8 +868,13 @@ int main(void)
 
     CHECK_OR_FAIL(wait_for(&a, &b, watch_recv_flowing, 30, "old transfer flowing"),
                   "FAIL: old transfer never flowed");
-    dbg(2, "old transfer tf=%u flowing in group %u, deleting group on BOTH sides\n",
-        tf_old, group_old);
+    Slot *sa_old = slot_by_tf(&a, tf_old);
+    Slot *sb_old = slot_by_tf(&b, tf_old);
+    uint64_t recv_before = sb_old->recv_bytes;
+    uint64_t pulled_before = sa_old->pulled;
+    dbg(2, "old transfer tf=%u in group %u: recv=%llu pulled=%llu, deleting group on BOTH sides\n",
+        tf_old, group_old, (unsigned long long)recv_before,
+        (unsigned long long)pulled_before);
 
     Tox_Err_Group_Leave errl1;
     Tox_Err_Group_Leave errl2;
@@ -869,12 +882,24 @@ int main(void)
     tox_group_leave(b.tox, b.group, (const uint8_t *)"bye", 3, &errl2);
     dbg(2, "leave errs: %d / %d\n", (int)errl1, (int)errl2);
 
-    uint64_t pause = now_ms() + 1000ULL;
+    /* ----------- the old transfer must die with PEER_LOST ----------- */
+    CHECK_OR_FAIL(wait_for(&a, &b, watch_ended_both, 20, "old transfer PEER_LOST both sides"),
+                  "FAIL: old transfer did not end after group delete");
+    CHECK_OR_FAIL(sa_old->reason == NGCFT_END_PEER_LOST,
+                  "FAIL: old sender reason=%s (expected PEER_LOST)", reason_str(sa_old->reason));
+    CHECK_OR_FAIL(sb_old->reason == NGCFT_END_PEER_LOST,
+                  "FAIL: old receiver reason=%s (expected PEER_LOST)", reason_str(sb_old->reason));
+    CHECK_OR_FAIL(sb_old->recv_bytes == recv_before,
+                  "FAIL: old receiver got data AFTER group delete (%llu -> %llu)",
+                  (unsigned long long)recv_before, (unsigned long long)sb_old->recv_bytes);
+    CHECK_OR_FAIL(sa_old->pulled == pulled_before,
+                  "FAIL: old sender pulled data AFTER group delete");
+    dbg(2, "old transfer dead on both sides, zero bytes crossed the deletion\n");
 
-    while (now_ms() < pause)
-    {
-        pump_once(&a, &b);
-    }
+    /* Retire the dead slots: tf numbers restart for the new group's
+     * peer identity, so callbacks must not find these old slots. */
+    sa_old->tf = 0xFE;
+    sb_old->tf = 0xFE;
 
     /* ----------- create a DIFFERENT group (number will be reused) ----------- */
     a.self_joined = false;
@@ -906,7 +931,7 @@ int main(void)
 
     if (g_new == group_old)
     {
-        dbg(2, "GROUP NUMBER REUSED: old=%u new=%u (the interesting case)\n",
+        dbg(2, "GROUP NUMBER REUSED: old=%u new=%u (the dangerous case)\n",
             group_old, g_new);
     }
     else
@@ -914,15 +939,13 @@ int main(void)
         dbg(2, "note: group number NOT reused: old=%u new=%u\n", group_old, g_new);
     }
 
-    /* ----------- new transfer while old state is still alive ----------- */
+    /* ----------- new transfer: must be clean, old state must not leak ----------- */
     uint8_t id_new[4] = { 0x52, 0x04, 0x05, 0x06 };
     uint8_t tf_new = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, id_new, sizeof(id_new),
                              150000ULL, 6666u, &tf_new),
                   "FAIL: ngcft_start (new) returned false");
-    dbg(2, "new transfer tf=%u (old tf=%u still alive)\n", tf_new, tf_old);
-    CHECK_OR_FAIL(tf_new != tf_old,
-                  "FAIL: transfer id collision old=%u new=%u", tf_old, tf_new);
+    dbg(2, "new transfer tf=%u (old tf=%u is dead)\n", tf_new, tf_old);
     g_watch_tf = tf_new;
 
     CHECK_OR_FAIL(wait_for(&a, &b, watch_ended_both, 40, "new transfer ended"),
@@ -934,23 +957,10 @@ int main(void)
     CHECK_OR_FAIL(sb_new->reason == NGCFT_END_COMPLETED,
                   "FAIL: new receiver reason=%s", reason_str(sb_new->reason));
     CHECK_OR_FAIL(verify_slot(&b, sb_new), "FAIL: new transfer data mismatch");
-    dbg(2, "new transfer COMPLETED and verified despite stale old state\n");
+    CHECK_OR_FAIL(sb_old->recv_bytes == recv_before,
+                  "FAIL: old receiver got data while the NEW group was active");
 
-    /* ----------- the old transfer must end too (any reason) ----------- */
-    Slot *sa_old = slot_by_tf(&a, tf_old);
-    Slot *sb_old = slot_by_tf(&b, tf_old);
-    dbg(2, "old transfer state: sender ended=%d reason=%s pulled=%llu | receiver ended=%d recv=%llu\n",
-        (int)sa_old->ended, reason_str(sa_old->reason),
-        (unsigned long long)sa_old->pulled,
-        (int)sb_old->ended, (unsigned long long)sb_old->recv_bytes);
-    g_watch_tf = tf_old;
-
-    CHECK_OR_FAIL(wait_for(&a, &b, watch_ended_both, 45, "old transfer ended"),
-                  "FAIL: old transfer never ended after group reuse");
-    dbg(2, "old transfer ended: sender=%s receiver=%s\n",
-        reason_str(sa_old->reason), reason_str(sb_old->reason));
-
-    dbg(2, "PASS: group number reuse survived, new transfer clean, old ended\n");
+    dbg(2, "PASS: reused group number never revived the old transfer, new one clean\n");
 
     app_cleanup(&a);
     app_cleanup(&b);

@@ -95,6 +95,11 @@ static const char *reason_str(NGCFT_End_Reason r)
             return "DENIED";
         }
 
+        case NGCFT_END_PEER_LOST:
+        {
+            return "PEER_LOST";
+        }
+
         default:
         {
             return "?";
