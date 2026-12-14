@@ -140,6 +140,41 @@ Unlike the original ft1, port 4 really exists: every transfer ends with an
 - OOM is handled gracefully everywhere: allocations are checked, deliveries
   and pulls are postponed to the next iterate, nothing crashes.
 
+## Security: transfers are bound to identities, not slot numbers
+
+NGC group numbers and peer ids are **reusable slots**: delete a group and
+the next group gets the same number; a peer leaves and the next joiner
+gets the same peer id. Keying transfers by those numbers alone would let
+a brand new group or a brand new peer inherit a running transfer - resume
+it, receive its data, or send it data. That is a cross-identity leak.
+
+ngcft therefore binds every peer record (and thus every transfer) to the
+**real identities** behind the slots:
+
+- the group's **chat id** (`tox_group_get_chat_id`), and
+- the peer's **public key** (`tox_group_peer_get_public_key`).
+
+The `(group number, peer id)` pair is only a routing cache. On every
+lookup the engine re-resolves the identities and compares:
+
+- same identity, same or moved slot -> routing is refreshed, transfers
+  continue;
+- slot gone (group deleted, peer left) -> all its transfers end with
+  `NGCFT_END_PEER_LOST` and the record is freed;
+- slot reused by a **different** chat id or public key -> same:
+  `NGCFT_END_PEER_LOST`, never a hand-over.
+
+Receive paths drop any packet whose slot no longer resolves to the
+stored identity, and `ngcft_iterate` revalidates every peer each turn,
+so a running transfer dies promptly instead of migrating. A new transfer
+to the new occupant works normally - it just starts from zero.
+
+Proven by the custom tests `04040` (group deleted mid-FT), `04050`
+(group number reused by a different group: old transfer frozen, zero
+bytes cross), `04100` (a *different* peer inherits the peer id: it
+receives nothing of the old file) and `04110` (leave + rejoin: the old
+transfer stays dead even for the same public key, a new one works).
+
 ## Wire protocol
 
 First byte = packet id (compatible with ft1 for 0x88..0x8C; 0x8D/0x8E are new):
@@ -198,3 +233,11 @@ sides and from inside callbacks, timeout, kill-from-callback refusal, 20k
 garbage packets, and a 6-thread fuzz (random API calls + re-entrant callbacks).
 All green under AddressSanitizer + UndefinedBehaviorSanitizer (leak check on)
 and ThreadSanitizer (zero races).
+
+On real toxcore (LAN-only, three instances where needed), the twelve
+standalone programs in `custom_tests/04000_...04110_` run the same
+scenarios end to end with extensive logging: clean transfer, request
+flow, deny + stop, three concurrent transfers, group delete mid-FT,
+group-number reuse, garbage flood, peer silence timeout, kill mid-FT,
+size extremes, peer-id reuse by a different peer, and leave + rejoin.
+All pass under AddressSanitizer with leak detection on.

@@ -32,6 +32,12 @@
  *   uses it anymore (that is the one thing no C library can guard).
  * - Time is measured internally from a monotonic millisecond clock;
  *   just call ngcft_iterate() regularly. No threads are created.
+ * - SECURITY: every transfer is bound to the group's chat id and the
+ *   peer's public key, never to the reusable (group number, peer id)
+ *   slots alone. If a group is deleted and its number reused, or a
+ *   peer leaves and another peer takes its peer id, the old transfers
+ *   end with NGCFT_END_PEER_LOST. No byte of an old transfer can ever
+ *   be sent to, or accepted from, a different identity.
  *
  * Requires: C99, POSIX threads (pthread), and the tox.h of the fork above.
  */
@@ -92,7 +98,9 @@ typedef enum NGCFT_End_Reason
     NGCFT_END_STOPPED_LOCAL,   /* you called ngcft_stop() */
     NGCFT_END_STOPPED_REMOTE,  /* the peer sent a STOP packet */
     NGCFT_END_TIMEOUT,         /* retries or silence gave up */
-    NGCFT_END_DENIED           /* peer refused our INIT (offer) */
+    NGCFT_END_DENIED,          /* peer refused our INIT (offer) */
+    NGCFT_END_PEER_LOST        /* group/peer gone, or slot reused by
+                                * a different identity (security) */
 } NGCFT_End_Reason;
 
 /* Tuning. Pass NULL to ngcft_new() for the defaults in comments. */
