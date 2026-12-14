@@ -1,5 +1,5 @@
 /*
- * ngc_ft.h - file transfers over Tox NGC group custom packets, in pure C.
+ * ngcft.h - file transfers over Tox NGC group custom packets, in pure C.
  *
  * This is a single-file merge of the ideas from Green-Sky/tox_ngc_ext
  * (1-byte custom packet demultiplexer) and Green-Sky/tox_ngc_ft1
@@ -11,7 +11,7 @@
  *
  * NOTE: in that fork the callback setter has NO user_data parameter.
  * The callback receives the user_data that you pass to tox_iterate()
- * on each loop turn. See ngc_ft_feed() below for the two wiring styles.
+ * on each loop turn. See ngcft_feed() below for the two wiring styles.
  *
  * ---------------------------------------------------------------------
  * THREAD SAFETY CONTRACT (please read)
@@ -20,26 +20,34 @@
  *   All internal state is protected by one plain (non-recursive) mutex.
  * - Your callbacks are ALWAYS fired WITHOUT the internal lock held,
  *   from a single "dispatcher" at a time. So a callback may freely call
- *   any ngc_ft_* function, even on the same transfer.
+ *   any ngcft_* function, even on the same transfer.
  * - Callbacks for one context are serialized: two callbacks never run
  *   at the same time, and they run in the order the events happened.
  * - Callbacks may run on ANY thread that called into the API (the thread
  *   that happened to start the dispatcher). Do not assume a thread.
- * - ngc_ft_kill() waits until all in-flight API calls and callbacks are
+ * - ngcft_kill() waits until all in-flight API calls and callbacks are
  *   done, then frees everything. Calling kill() from inside a callback
  *   is refused (it would deadlock); it logs and returns instead.
  * - After kill() returns, the pointer is dangling. Make sure no thread
  *   uses it anymore (that is the one thing no C library can guard).
  * - The library never reads a clock itself. Time only advances when you
- *   call ngc_ft_iterate() with a time delta. No threads are created.
+ *   call ngcft_iterate() with a time delta. No threads are created.
  *
  * Requires: C99, POSIX threads (pthread), and the tox.h of the fork above.
  */
 
-#ifndef NGC_FT_H
-#define NGC_FT_H
+#ifndef NGCFT_H
+#define NGCFT_H
 
+/* In-tree (and inside the toxcore amalgamation) the tox API lives at
+ * ../toxcore/tox.h; the amalgamation generator strips quoted includes.
+ * Define NGCFT_STANDALONE when building this module outside the toxcore
+ * tree against an installed <tox/tox.h>. */
+#if defined(NGCFT_STANDALONE)
 #include <tox/tox.h>
+#else
+#include "../toxcore/tox.h"
+#endif
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -51,57 +59,57 @@ extern "C" {
 
 /* Payload bytes per DATA packet. 496 + 4 header bytes = 500, which fits
  * the classic Tox lossy packet limit (and the fork's larger one too). */
-#define NGC_FT_CHUNK_SIZE 496
+#define NGCFT_CHUNK_SIZE 496
 
 /* Maximum size of a file_id in bytes (a 32 byte hash fits easily). */
-#define NGC_FT_MAX_FILE_ID 64
+#define NGCFT_MAX_FILE_ID 64
 
 /* Maximum chunks in flight per transfer (send window cap). */
-#define NGC_FT_MAX_WINDOW 32
+#define NGCFT_MAX_WINDOW 32
 
 /* u16 sequence numbers never wrap inside one transfer, so a transfer
  * can carry at most 65536 chunks. */
-#define NGC_FT_MAX_FILE_SIZE ((uint64_t)65536 * (uint64_t)NGC_FT_CHUNK_SIZE)
+#define NGCFT_MAX_FILE_SIZE ((uint64_t)65536 * (uint64_t)NGCFT_CHUNK_SIZE)
 
-typedef struct NGC_FT NGC_FT;
+typedef struct NGCFT NGCFT;
 
-/* Why a transfer ended. Delivered through ngc_ft_ended_cb. */
-typedef enum NGC_FT_End_Reason
+/* Why a transfer ended. Delivered through ngcft_ended_cb. */
+typedef enum NGCFT_End_Reason
 {
-    NGC_FT_END_COMPLETED = 0,   /* all bytes sent/received and acked */
-    NGC_FT_END_STOPPED_LOCAL,   /* you called ngc_ft_stop() */
-    NGC_FT_END_STOPPED_REMOTE,  /* the peer sent a STOP packet */
-    NGC_FT_END_TIMEOUT,         /* retries or silence gave up */
-    NGC_FT_END_DENIED           /* peer refused our INIT (offer) */
-} NGC_FT_End_Reason;
+    NGCFT_END_COMPLETED = 0,   /* all bytes sent/received and acked */
+    NGCFT_END_STOPPED_LOCAL,   /* you called ngcft_stop() */
+    NGCFT_END_STOPPED_REMOTE,  /* the peer sent a STOP packet */
+    NGCFT_END_TIMEOUT,         /* retries or silence gave up */
+    NGCFT_END_DENIED           /* peer refused our INIT (offer) */
+} NGCFT_End_Reason;
 
-/* Tuning. Pass NULL to ngc_ft_new() for the defaults in comments. */
-typedef struct NGC_FT_Options
+/* Tuning. Pass NULL to ngcft_new() for the defaults in comments. */
+typedef struct NGCFT_Options
 {
     float init_retry_timeout;    /* seconds between INIT retries, 10.0 */
     float give_up_timeout;       /* seconds of silence before giving up, 30.0 */
-    uint32_t max_window_chunks;  /* max chunks in flight, 32 (cap NGC_FT_MAX_WINDOW) */
-} NGC_FT_Options;
+    uint32_t max_window_chunks;  /* max chunks in flight, 32 (cap NGCFT_MAX_WINDOW) */
+} NGCFT_Options;
 
-/* Create / destroy. ngc_ft_new returns NULL only on bad input or OOM. */
-NGC_FT *ngc_ft_new(const NGC_FT_Options *options);
-void ngc_ft_kill(NGC_FT *ft);
+/* Create / destroy. ngcft_new returns NULL only on bad input or OOM. */
+NGCFT *ngcft_new(const NGCFT_Options *options);
+void ngcft_kill(NGCFT *ft);
 
 /* ------------------------------------------------------------------ */
 /* Callbacks. All of them fire WITHOUT the internal lock held, so you  */
-/* may call any ngc_ft_* function from inside them.                    */
+/* may call any ngcft_* function from inside them.                    */
 /* ------------------------------------------------------------------ */
 
 /* A peer asks you to send them a file (kind + id). Typical response:
- * look up the file, then call ngc_ft_start() to offer it. */
-typedef void ngc_ft_recv_request_cb(
+ * look up the file, then call ngcft_start() to offer it. */
+typedef void ngcft_recv_request_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
     void *user_data);
 
 /* A peer offers you a file. Return true to accept, false to deny.
  * The library sends INIT_ACK or INIT_DENY for you afterwards. */
-typedef bool ngc_ft_recv_init_cb(
+typedef bool ngcft_recv_init_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
     uint8_t transfer_id, uint64_t file_size,
@@ -109,85 +117,85 @@ typedef bool ngc_ft_recv_init_cb(
 
 /* The box asks YOU for data: fill exactly data_size bytes at offset
  * into out_data. This is the "chunk in" port. data_size is at most
- * NGC_FT_CHUNK_SIZE (smaller only for the last chunk of a file). */
-typedef void ngc_ft_send_data_cb(
+ * NGCFT_CHUNK_SIZE (smaller only for the last chunk of a file). */
+typedef void ngcft_send_data_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint8_t transfer_id, uint64_t offset, uint8_t *out_data, size_t data_size,
     void *user_data);
 
 /* The box hands you data: in-order, reassembled, duplicates removed.
  * This is the "chunk out" port. Just take it (copy it somewhere). */
-typedef void ngc_ft_recv_data_cb(
+typedef void ngcft_recv_data_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint8_t transfer_id, uint64_t offset, const uint8_t *data, size_t data_size,
     void *user_data);
 
 /* A transfer ended (for any reason, on either side). After this fires,
  * the transfer_id is free again. */
-typedef void ngc_ft_ended_cb(
+typedef void ngcft_ended_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
-    uint8_t transfer_id, NGC_FT_End_Reason reason,
+    uint8_t transfer_id, NGCFT_End_Reason reason,
     void *user_data);
 
 /* Register callbacks (NULL clears). Safe from any thread. */
-void ngc_ft_set_recv_request_cb(NGC_FT *ft, ngc_ft_recv_request_cb *cb, void *user_data);
-void ngc_ft_set_recv_init_cb(NGC_FT *ft, ngc_ft_recv_init_cb *cb, void *user_data);
-void ngc_ft_set_send_data_cb(NGC_FT *ft, ngc_ft_send_data_cb *cb, void *user_data);
-void ngc_ft_set_recv_data_cb(NGC_FT *ft, ngc_ft_recv_data_cb *cb, void *user_data);
-void ngc_ft_set_ended_cb(NGC_FT *ft, ngc_ft_ended_cb *cb, void *user_data);
+void ngcft_set_recv_request_cb(NGCFT *ft, ngcft_recv_request_cb *cb, void *user_data);
+void ngcft_set_recv_init_cb(NGCFT *ft, ngcft_recv_init_cb *cb, void *user_data);
+void ngcft_set_send_data_cb(NGCFT *ft, ngcft_send_data_cb *cb, void *user_data);
+void ngcft_set_recv_data_cb(NGCFT *ft, ngcft_recv_data_cb *cb, void *user_data);
+void ngcft_set_ended_cb(NGCFT *ft, ngcft_ended_cb *cb, void *user_data);
 
 /* ------------------------------------------------------------------ */
 /* Actions (the "you call the box" ports)                              */
 /* ------------------------------------------------------------------ */
 
 /* Ask a peer to send you a file. They get recv_request_cb. */
-bool ngc_ft_request(
-    NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+bool ngcft_request(
+    NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size);
 
 /* Offer a file to a peer (the "start" port). On success *out_transfer_id
  * receives the new id (may be NULL if you don't care). The peer gets
  * recv_init_cb; data starts flowing once they accept. */
-bool ngc_ft_start(
-    NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+bool ngcft_start(
+    NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
     uint64_t file_size, uint8_t *out_transfer_id);
 
 /* Stop a transfer (send or receive direction) and tell the peer why.
  * reason is one app-defined byte, passed through to the peer's STOP
- * handling. Your ended_cb fires with NGC_FT_END_STOPPED_LOCAL. */
-bool ngc_ft_stop(
-    NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+ * handling. Your ended_cb fires with NGCFT_END_STOPPED_LOCAL. */
+bool ngcft_stop(
+    NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint8_t transfer_id, uint8_t reason);
 
 /* The clock port. Call every 10-50 ms with the elapsed seconds since
  * the previous call. Drives retries, retransmits, timeouts and pulls
  * new chunks from your send_data_cb. No internal time source exists. */
-void ngc_ft_iterate(NGC_FT *ft, Tox *tox, float time_delta);
+void ngcft_iterate(NGCFT *ft, Tox *tox, float time_delta);
 
 /* ------------------------------------------------------------------ */
 /* The "feed" port. This function has EXACTLY the signature of         */
 /* tox_group_custom_private_packet_cb. The fork delivers the           */
 /* user_data argument of tox_iterate() to the callback, so:            */
 /*                                                                     */
-/* Wiring A - pass the NGC_FT* straight to tox_iterate:                */
-/*   tox_callback_group_custom_private_packet(tox, ngc_ft_feed);       */
+/* Wiring A - pass the NGCFT* straight to tox_iterate:                */
+/*   tox_callback_group_custom_private_packet(tox, ngcft_feed);       */
 /*   ...                                                               */
-/*   tox_iterate(tox, ft);          // ft = your NGC_FT*               */
+/*   tox_iterate(tox, ft);          // ft = your NGCFT*               */
 /*                                                                     */
 /* Wiring B - your app passes its own struct to tox_iterate (typical). */
-/* Then register a 3-line trampoline that forwards to ngc_ft_feed:     */
+/* Then register a 3-line trampoline that forwards to ngcft_feed:     */
 /*                                                                     */
 /*   static void my_cb(Tox *t, uint32_t g, uint32_t p,                 */
 /*                     const uint8_t *d, size_t n, void *ud)           */
 /*   {                                                               */
 /*       MyApp *app = (MyApp *)ud;                                     */
-/*       ngc_ft_feed(t, g, p, d, n, app->ft);                          */
+/*       ngcft_feed(t, g, p, d, n, app->ft);                          */
 /*   }                                                               */
 /*   tox_callback_group_custom_private_packet(tox, my_cb);             */
 /*   tox_iterate(tox, app);                                            */
 /* ------------------------------------------------------------------ */
-void ngc_ft_feed(
+void ngcft_feed(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     const uint8_t *data, size_t length, void *user_data);
 
@@ -196,18 +204,18 @@ void ngc_ft_feed(
 /* Custom packets whose first byte is NOT one of the file transfer ids */
 /* (0x88..0x8E) are dispatched to a handler you register per byte.     */
 /* The handler gets the payload WITHOUT the leading id byte, fires     */
-/* without the internal lock, and may call any ngc_ft_* function.      */
+/* without the internal lock, and may call any ngcft_* function.      */
 /* ------------------------------------------------------------------ */
-typedef void ngc_ft_packet_cb(
+typedef void ngcft_packet_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint8_t packet_id, const uint8_t *payload, size_t payload_size,
     void *user_data);
 
 /* Returns false for reserved ids (0x00 and 0x88..0x8E) or bad input. */
-bool ngc_ft_set_packet_handler(NGC_FT *ft, uint8_t packet_id, ngc_ft_packet_cb *cb, void *user_data);
+bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id, ngcft_packet_cb *cb, void *user_data);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NGC_FT_H */
+#endif /* NGCFT_H */

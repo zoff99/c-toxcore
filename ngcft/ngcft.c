@@ -1,7 +1,7 @@
 /*
- * ngc_ft.c - file transfers over Tox NGC group custom packets, in pure C.
+ * ngcft.c - file transfers over Tox NGC group custom packets, in pure C.
  *
- * Read ngc_ft.h first (especially the THREAD SAFETY CONTRACT).
+ * Read ngcft.h first (especially the THREAD SAFETY CONTRACT).
  *
  * How this file is organized (top to bottom):
  *   1. constants, logging, small helpers
@@ -10,9 +10,9 @@
  *   4. little-endian wire helpers and packet senders
  *   5. lookup / alloc / free helpers for peers and transfers
  *   6. incoming packet handlers (run WITH the lock held)
- *   7. ngc_ft_iterate logic (runs WITH the lock held)
+ *   7. ngcft_iterate logic (runs WITH the lock held)
  *   8. callback firing + "pull" completions (run WITHOUT the lock)
- *   9. public API wrappers (thin: enter, lock, work, unlock, dispatch)
+ *   9. public API wrappers (thin: ngcft_enter, lock, work, unlock, dispatch)
  *
  * The golden rules used everywhere:
  *   - Internal state is only touched while ft->lock is held.
@@ -23,7 +23,7 @@
  *   - No assert(), no abort(): bad input is logged and ignored.
  */
 
-#include "ngc_ft.h"
+#include "ngcft.h"
 
 #include <pthread.h>
 #include <stdio.h>
@@ -36,30 +36,30 @@
 
 /* Wire packet ids (first byte of every custom packet). 0x88..0x8C are
  * compatible with Green-Sky/tox_ngc_ft1. 0x8D/0x8E are new here. */
-#define PKT_REQUEST    0x88
-#define PKT_INIT       0x89
-#define PKT_INIT_ACK   0x8A
-#define PKT_DATA       0x8B
-#define PKT_DATA_ACK   0x8C
-#define PKT_STOP       0x8D
-#define PKT_INIT_DENY  0x8E
+#define NGCFT_PKT_REQUEST    0x88
+#define NGCFT_PKT_INIT       0x89
+#define NGCFT_PKT_INIT_ACK   0x8A
+#define NGCFT_PKT_DATA       0x8B
+#define NGCFT_PKT_DATA_ACK   0x8C
+#define NGCFT_PKT_STOP       0x8D
+#define NGCFT_PKT_INIT_DENY  0x8E
 
 /* Public Tox custom packet size cap (from tox.h of the fork). */
-#define NGC_FT_MAX_PACKET 1373
+#define NGCFT_MAX_PACKET 1373
 
 /* How many received sequence ids we bundle into one DATA_ACK. */
-#define ACK_BUNDLE 3
+#define NGCFT_ACK_BUNDLE 3
 
 /* Default option values. */
-#define DEFAULT_INIT_RETRY 10.0f
-#define DEFAULT_GIVE_UP    30.0f
-#define DEFAULT_WINDOW     32
+#define NGCFT_DEFAULT_INIT_RETRY 10.0f
+#define NGCFT_DEFAULT_GIVE_UP    30.0f
+#define NGCFT_DEFAULT_WINDOW     32
 
-/* Define NGC_FT_DEBUG at compile time to get chatty logs on stderr. */
-#if defined(NGC_FT_DEBUG)
-#define NGC_FT_LOG(...) fprintf(stderr, "ngc_ft: " __VA_ARGS__)
+/* Define NGCFT_DEBUG at compile time to get chatty logs on stderr. */
+#if defined(NGCFT_DEBUG)
+#define NGCFT_LOG(...) fprintf(stderr, "ngcft: " __VA_ARGS__)
 #else
-#define NGC_FT_LOG(...) ((void)0)
+#define NGCFT_LOG(...) ((void)0)
 #endif
 
 /* ================================================================== */
@@ -68,123 +68,123 @@
 
 /* One chunk on the sending side. It lives in a fixed array inside the
  * transfer, so no per-chunk allocation is needed. */
-typedef enum Slot_State
+typedef enum ngcft_slot_state
 {
-    SLOT_FREE = 0,   /* empty, usable for a new chunk */
-    SLOT_FILLING,    /* app callback is filling it right now (queued) */
-    SLOT_SENT        /* on the wire, waiting for an ack */
-} Slot_State;
+    NGCFT_SLOT_FREE = 0,   /* empty, usable for a new chunk */
+    NGCFT_SLOT_FILLING,    /* app callback is filling it right now (queued) */
+    NGCFT_SLOT_SENT        /* on the wire, waiting for an ack */
+} ngcft_slot_state;
 
-typedef struct Send_Slot
+typedef struct ngcft_send_slot
 {
-    Slot_State state;
+    ngcft_slot_state state;
     uint16_t seq_id;
     size_t data_size;
     float sent_at;                    /* ft->now when last (re)sent */
-    uint8_t data[NGC_FT_CHUNK_SIZE];
-} Send_Slot;
+    uint8_t data[NGCFT_CHUNK_SIZE];
+} ngcft_send_slot;
 
-typedef enum Send_State
+typedef enum ngcft_send_state
 {
-    SEND_INIT_SENT = 0,  /* offer sent, waiting for INIT_ACK */
-    SEND_SENDING,        /* accepted, pulling + sending chunks */
-    SEND_FINISHING       /* all bytes pulled, waiting for last acks */
-} Send_State;
+    NGCFT_SEND_INIT_SENT = 0,  /* offer sent, waiting for INIT_ACK */
+    NGCFT_SEND_SENDING,        /* accepted, pulling + sending chunks */
+    NGCFT_SEND_FINISHING       /* all bytes pulled, waiting for last acks */
+} ngcft_send_state;
 
-typedef struct Send_Transfer
+typedef struct ngcft_send_transfer
 {
-    struct Send_Transfer *next;
+    struct ngcft_send_transfer *next;
     uint8_t transfer_id;
     uint32_t generation;      /* guards against transfer_id reuse */
     uint32_t file_kind;
-    uint8_t file_id[NGC_FT_MAX_FILE_ID];
+    uint8_t file_id[NGCFT_MAX_FILE_ID];
     size_t file_id_size;
     uint64_t file_size;
     uint64_t pulled_bytes;    /* bytes already requested from the app */
-    Send_State state;
+    ngcft_send_state state;
     uint32_t inits_sent;
     float last_activity;      /* ft->now of last ack / state change */
     uint16_t next_seq_id;
     uint32_t window;          /* allowed chunks in flight (2..max) */
     uint32_t acks_since_grow;
     float srtt;               /* smoothed round trip time, 0 = unknown */
-    Send_Slot slots[NGC_FT_MAX_WINDOW];
-} Send_Transfer;
+    ngcft_send_slot slots[NGCFT_MAX_WINDOW];
+} ngcft_send_transfer;
 
 /* One chunk on the receiving side, held until it can be delivered
- * in order. Indexed by (seq_id % NGC_FT_MAX_WINDOW). */
-typedef struct Recv_Slot
+ * in order. Indexed by (seq_id % NGCFT_MAX_WINDOW). */
+typedef struct ngcft_recv_slot
 {
     bool used;
     uint16_t seq_id;
     size_t data_size;
-    uint8_t data[NGC_FT_CHUNK_SIZE];
-} Recv_Slot;
+    uint8_t data[NGCFT_CHUNK_SIZE];
+} ngcft_recv_slot;
 
-typedef enum Recv_State
+typedef enum ngcft_recv_state
 {
-    RECV_PENDING_ACCEPT = 0,  /* app callback decision is queued */
-    RECV_RECEIVING,           /* accepted, data may flow */
-    RECV_DONE                 /* complete; linger to re-ack retransmits */
-} Recv_State;
+    NGCFT_RECV_PENDING_ACCEPT = 0,  /* app callback decision is queued */
+    NGCFT_RECV_RECEIVING,           /* accepted, data may flow */
+    NGCFT_RECV_DONE                 /* complete; linger to re-ack retransmits */
+} ngcft_recv_state;
 
-typedef struct Recv_Transfer
+typedef struct ngcft_recv_transfer
 {
-    struct Recv_Transfer *next;
+    struct ngcft_recv_transfer *next;
     uint8_t transfer_id;
     uint32_t generation;
     uint32_t file_kind;
-    uint8_t file_id[NGC_FT_MAX_FILE_ID];
+    uint8_t file_id[NGCFT_MAX_FILE_ID];
     size_t file_id_size;
     uint64_t file_size;
     uint64_t received_bytes;  /* bytes already delivered to the app */
-    Recv_State state;
+    ngcft_recv_state state;
     float last_activity;
     uint16_t next_seq_id;     /* next seq we must deliver */
-    uint16_t ack_ids[ACK_BUNDLE];
+    uint16_t ack_ids[NGCFT_ACK_BUNDLE];
     size_t ack_count;
-    Recv_Slot ring[NGC_FT_MAX_WINDOW];
-} Recv_Transfer;
+    ngcft_recv_slot ring[NGCFT_MAX_WINDOW];
+} ngcft_recv_transfer;
 
-typedef struct Peer
+typedef struct ngcft_peer
 {
-    struct Peer *next;
+    struct ngcft_peer *next;
     uint32_t group_number;
     uint32_t peer_id;
-    Send_Transfer *sends;
-    Recv_Transfer *recvs;
+    ngcft_send_transfer *sends;
+    ngcft_recv_transfer *recvs;
     uint8_t next_transfer_id;  /* rotation hint for id allocation */
-} Peer;
+} ngcft_peer;
 
 /* A queued callback. Everything the callback needs is COPIED here,
  * including the callback pointer itself (captured at enqueue time).
  * That is what makes it safe to free transfers while events wait. */
-typedef enum Event_Kind
+typedef enum ngcft_event_kind
 {
-    EV_RECV_REQUEST = 0,
-    EV_RECV_INIT,       /* "pull": needs the app's bool answer */
-    EV_SEND_DATA,       /* "pull": needs the app to fill data[] */
-    EV_RECV_DATA,
-    EV_ENDED,
-    EV_CUSTOM_PACKET
-} Event_Kind;
+    NGCFT_EV_RECV_REQUEST = 0,
+    NGCFT_EV_RECV_INIT,       /* "pull": needs the app's bool answer */
+    NGCFT_EV_SEND_DATA,       /* "pull": needs the app to fill data[] */
+    NGCFT_EV_RECV_DATA,
+    NGCFT_EV_ENDED,
+    NGCFT_EV_CUSTOM_PACKET
+} ngcft_event_kind;
 
-typedef union Event_Callback
+typedef union ngcft_event_callback
 {
-    ngc_ft_recv_request_cb *recv_request;
-    ngc_ft_recv_init_cb *recv_init;
-    ngc_ft_send_data_cb *send_data;
-    ngc_ft_recv_data_cb *recv_data;
-    ngc_ft_ended_cb *ended;
-    ngc_ft_packet_cb *custom;
-} Event_Callback;
+    ngcft_recv_request_cb *recv_request;
+    ngcft_recv_init_cb *recv_init;
+    ngcft_send_data_cb *send_data;
+    ngcft_recv_data_cb *recv_data;
+    ngcft_ended_cb *ended;
+    ngcft_packet_cb *custom;
+} ngcft_event_callback;
 
-typedef struct Event
+typedef struct ngcft_event
 {
-    struct Event *next;
-    Event_Kind kind;
+    struct ngcft_event *next;
+    ngcft_event_kind kind;
     Tox *tox;
-    Event_Callback cb;
+    ngcft_event_callback cb;
     void *user_data;
     uint32_t group_number;
     uint32_t peer_id;
@@ -192,16 +192,16 @@ typedef struct Event
     uint8_t transfer_id;
     uint32_t generation;
     uint16_t seq_id;
-    uint64_t offset;        /* data offset; file_size for EV_RECV_INIT */
+    uint64_t offset;        /* data offset; file_size for NGCFT_EV_RECV_INIT */
     size_t data_size;
-    NGC_FT_End_Reason reason;
-    uint8_t packet_id;      /* EV_CUSTOM_PACKET */
-    uint8_t file_id[NGC_FT_MAX_FILE_ID];
+    NGCFT_End_Reason reason;
+    uint8_t packet_id;      /* NGCFT_EV_CUSTOM_PACKET */
+    uint8_t file_id[NGCFT_MAX_FILE_ID];
     size_t file_id_size;
-    uint8_t data[NGC_FT_MAX_PACKET];
-} Event;
+    uint8_t data[NGCFT_MAX_PACKET];
+} ngcft_event;
 
-struct NGC_FT
+struct NGCFT
 {
     pthread_mutex_t lock;       /* PLAIN mutex, never recursive */
     pthread_cond_t idle_cond;   /* signaled when the context goes idle */
@@ -212,25 +212,25 @@ struct NGC_FT
     pthread_t callback_thread;  /* who is running user code right now */
 
     float now;                  /* virtual clock, seconds (iterate only) */
-    NGC_FT_Options options;
+    NGCFT_Options options;
     uint32_t next_generation;
 
-    Peer *peers;
-    Event *queue_head;
-    Event *queue_tail;
+    ngcft_peer *peers;
+    ngcft_event *queue_head;
+    ngcft_event *queue_tail;
 
-    ngc_ft_recv_request_cb *cb_recv_request;
-    ngc_ft_recv_init_cb *cb_recv_init;
-    ngc_ft_send_data_cb *cb_send_data;
-    ngc_ft_recv_data_cb *cb_recv_data;
-    ngc_ft_ended_cb *cb_ended;
+    ngcft_recv_request_cb *cb_recv_request;
+    ngcft_recv_init_cb *cb_recv_init;
+    ngcft_send_data_cb *cb_send_data;
+    ngcft_recv_data_cb *cb_recv_data;
+    ngcft_ended_cb *cb_ended;
     void *ud_recv_request;
     void *ud_recv_init;
     void *ud_send_data;
     void *ud_recv_data;
     void *ud_ended;
 
-    ngc_ft_packet_cb *packet_handlers[256];
+    ngcft_packet_cb *packet_handlers[256];
     void *packet_ud[256];
 };
 
@@ -240,7 +240,7 @@ struct NGC_FT
 
 /* Enter a public API call. Returns false if the context is dying.
  * The count keeps kill() from freeing memory under our feet. */
-static bool enter(NGC_FT *ft)
+static bool ngcft_enter(NGCFT *ft)
 {
     if (ft == NULL)
     {
@@ -261,7 +261,7 @@ static bool enter(NGC_FT *ft)
 }
 
 /* Leave a public API call (after its dispatch step). */
-static void leave(NGC_FT *ft)
+static void ngcft_leave(NGCFT *ft)
 {
     pthread_mutex_lock(&ft->lock);
     ft->active_calls--;
@@ -276,9 +276,9 @@ static void leave(NGC_FT *ft)
 
 /* Allocate a zeroed event. Zeroing matters: the data buffer goes over
  * the network, so it must never contain leftover heap bytes. */
-static Event *new_event(Event_Kind kind)
+static ngcft_event *ngcft_new_event(ngcft_event_kind kind)
 {
-    Event *ev = (Event *)calloc(1, sizeof(Event));
+    ngcft_event *ev = (ngcft_event *)calloc(1, sizeof(ngcft_event));
 
     if (ev != NULL)
     {
@@ -289,7 +289,7 @@ static Event *new_event(Event_Kind kind)
 }
 
 /* Append an event. Called WITH the lock held. Takes ownership of ev. */
-static void enqueue_event(NGC_FT *ft, Event *ev)
+static void ngcft_enqueue_event(NGCFT *ft, ngcft_event *ev)
 {
     ev->next = NULL;
 
@@ -306,13 +306,13 @@ static void enqueue_event(NGC_FT *ft, Event *ev)
 }
 
 /* Forward declarations for the dispatcher (defined in section 8). */
-static void fire_event(NGC_FT *ft, Event *ev);
+static void ngcft_fire_event(NGCFT *ft, ngcft_event *ev);
 
 /* Fire queued callbacks WITHOUT the lock. Only one thread dispatches
  * at a time (the dispatching flag). If a callback calls back into the
  * API, that nested call sees the flag and leaves its events for us,
  * so ordering stays FIFO and no lock is ever held recursively. */
-static void dispatch_events(NGC_FT *ft)
+static void ngcft_dispatch_events(NGCFT *ft)
 {
     pthread_mutex_lock(&ft->lock);
 
@@ -328,7 +328,7 @@ static void dispatch_events(NGC_FT *ft)
     for (;;)
     {
         pthread_mutex_lock(&ft->lock);
-        Event *ev = ft->queue_head;
+        ngcft_event *ev = ft->queue_head;
 
         if (ev != NULL)
         {
@@ -347,7 +347,7 @@ static void dispatch_events(NGC_FT *ft)
             break;
         }
 
-        fire_event(ft, ev);   /* user code runs here, NO lock held */
+        ngcft_fire_event(ft, ev);   /* user code runs here, NO lock held */
         free(ev);
     }
 
@@ -361,13 +361,13 @@ static void dispatch_events(NGC_FT *ft)
 /* 4. wire helpers and packet senders (all called WITH the lock)       */
 /* ================================================================== */
 
-static void put_u16(uint8_t *p, uint16_t v)
+static void ngcft_put_u16(uint8_t *p, uint16_t v)
 {
     p[0] = (uint8_t)(v & 0xff);
     p[1] = (uint8_t)((v >> 8) & 0xff);
 }
 
-static void put_u32(uint8_t *p, uint32_t v)
+static void ngcft_put_u32(uint8_t *p, uint32_t v)
 {
     p[0] = (uint8_t)(v & 0xff);
     p[1] = (uint8_t)((v >> 8) & 0xff);
@@ -375,31 +375,31 @@ static void put_u32(uint8_t *p, uint32_t v)
     p[3] = (uint8_t)((v >> 24) & 0xff);
 }
 
-static void put_u64(uint8_t *p, uint64_t v)
+static void ngcft_put_u64(uint8_t *p, uint64_t v)
 {
-    put_u32(p, (uint32_t)(v & 0xffffffffu));
-    put_u32(p + 4, (uint32_t)(v >> 32));
+    ngcft_put_u32(p, (uint32_t)(v & 0xffffffffu));
+    ngcft_put_u32(p + 4, (uint32_t)(v >> 32));
 }
 
-static uint16_t get_u16(const uint8_t *p)
+static uint16_t ngcft_get_u16(const uint8_t *p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }
 
-static uint32_t get_u32(const uint8_t *p)
+static uint32_t ngcft_get_u32(const uint8_t *p)
 {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8)
          | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-static uint64_t get_u64(const uint8_t *p)
+static uint64_t ngcft_get_u64(const uint8_t *p)
 {
-    return (uint64_t)get_u32(p) | ((uint64_t)get_u32(p + 4) << 32);
+    return (uint64_t)ngcft_get_u32(p) | ((uint64_t)ngcft_get_u32(p + 4) << 32);
 }
 
 /* One place where we talk to Tox. Failures are logged, never fatal:
  * the retry logic in iterate() covers lost control packets. */
-static bool send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
+static bool ngcft_send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
                      bool lossless, const uint8_t *data, size_t length)
 {
     Tox_Err_Group_Send_Custom_Private_Packet err;
@@ -408,20 +408,20 @@ static bool send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
     if (!ok)
     {
-        NGC_FT_LOG("send failed (err=%d, lossless=%d, len=%zu)\n",
+        NGCFT_LOG("send failed (err=%d, lossless=%d, len=%zu)\n",
                    (int)err, (int)lossless, length);
     }
 
     return ok;
 }
 
-static void send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
                              uint32_t kind, const uint8_t *id, size_t id_size)
 {
-    uint8_t buf[1 + 4 + NGC_FT_MAX_FILE_ID];
+    uint8_t buf[1 + 4 + NGCFT_MAX_FILE_ID];
     size_t len = 0;
-    buf[len++] = PKT_REQUEST;
-    put_u32(buf + len, kind);
+    buf[len++] = NGCFT_PKT_REQUEST;
+    ngcft_put_u32(buf + len, kind);
     len += 4;
 
     if (id_size > 0)
@@ -430,89 +430,95 @@ static void send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
     }
 
     len += id_size;
-    send_raw(tox, g, p, true, buf, len);   /* control: lossless */
+    ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
-static void send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
-                          const Send_Transfer *t)
+static void ngcft_send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
+                          const ngcft_send_transfer *t)
 {
-    uint8_t buf[1 + 4 + 8 + 1 + NGC_FT_MAX_FILE_ID];
+    uint8_t buf[1 + 4 + 8 + 1 + NGCFT_MAX_FILE_ID];
     size_t len = 0;
-    buf[len++] = PKT_INIT;
-    put_u32(buf + len, t->file_kind);
+    buf[len++] = NGCFT_PKT_INIT;
+    ngcft_put_u32(buf + len, t->file_kind);
     len += 4;
-    put_u64(buf + len, t->file_size);
+    ngcft_put_u64(buf + len, t->file_size);
     len += 8;
     buf[len++] = t->transfer_id;
     memcpy(buf + len, t->file_id, t->file_id_size);
     len += t->file_id_size;
-    send_raw(tox, g, p, true, buf, len);   /* control: lossless */
+    ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
-static void send_init_ack_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf)
+static void ngcft_send_init_ack_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf)
 {
     uint8_t buf[2];
-    buf[0] = PKT_INIT_ACK;
+    buf[0] = NGCFT_PKT_INIT_ACK;
     buf[1] = tf;
-    send_raw(tox, g, p, true, buf, sizeof(buf));
+    ngcft_send_raw(tox, g, p, true, buf, sizeof(buf));
 }
 
-static void send_init_deny_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf)
+static void ngcft_send_init_deny_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf)
 {
     uint8_t buf[2];
-    buf[0] = PKT_INIT_DENY;
+    buf[0] = NGCFT_PKT_INIT_DENY;
     buf[1] = tf;
-    send_raw(tox, g, p, true, buf, sizeof(buf));
+    ngcft_send_raw(tox, g, p, true, buf, sizeof(buf));
 }
 
-static void send_data_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+static void ngcft_send_data_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
                           uint16_t seq, const uint8_t *data, size_t data_size)
 {
-    uint8_t buf[1 + 1 + 2 + NGC_FT_CHUNK_SIZE];
+    uint8_t buf[1 + 1 + 2 + NGCFT_CHUNK_SIZE];
     size_t len = 0;
-    buf[len++] = PKT_DATA;
+    buf[len++] = NGCFT_PKT_DATA;
     buf[len++] = tf;
-    put_u16(buf + len, seq);
+    ngcft_put_u16(buf + len, seq);
     len += 2;
     memcpy(buf + len, data, data_size);
     len += data_size;
-    send_raw(tox, g, p, false, buf, len);  /* data: lossy on purpose */
+    ngcft_send_raw(tox, g, p, false, buf, len);  /* data: lossy on purpose */
 }
 
-static void send_data_ack_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+static void ngcft_send_data_ack_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
                               const uint16_t *seqs, size_t count)
 {
-    uint8_t buf[1 + 1 + 2 * ACK_BUNDLE];
+    uint8_t buf[1 + 1 + 2 * NGCFT_ACK_BUNDLE];
     size_t len = 0;
-    buf[len++] = PKT_DATA_ACK;
+    buf[len++] = NGCFT_PKT_DATA_ACK;
     buf[len++] = tf;
+
+    /* never bundle more acks than fit into the packet buffer */
+    if (count > NGCFT_ACK_BUNDLE)
+    {
+        count = NGCFT_ACK_BUNDLE;
+    }
 
     for (size_t i = 0; i < count; i++)
     {
-        put_u16(buf + len, seqs[i]);
+        ngcft_put_u16(buf + len, seqs[i]);
         len += 2;
     }
 
-    send_raw(tox, g, p, false, buf, len);  /* acks: lossy, they repeat */
+    ngcft_send_raw(tox, g, p, false, buf, len);  /* acks: lossy, they repeat */
 }
 
-static void send_stop_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+static void ngcft_send_stop_pkt(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
                           uint8_t reason)
 {
     uint8_t buf[3];
-    buf[0] = PKT_STOP;
+    buf[0] = NGCFT_PKT_STOP;
     buf[1] = tf;
     buf[2] = reason;
-    send_raw(tox, g, p, true, buf, sizeof(buf));
+    ngcft_send_raw(tox, g, p, true, buf, sizeof(buf));
 }
 
 /* ================================================================== */
 /* 5. lookup / alloc / free helpers (WITH the lock)                    */
 /* ================================================================== */
 
-static Peer *find_peer(NGC_FT *ft, uint32_t g, uint32_t p)
+static ngcft_peer *ngcft_find_peer(NGCFT *ft, uint32_t g, uint32_t p)
 {
-    for (Peer *it = ft->peers; it != NULL; it = it->next)
+    for (ngcft_peer *it = ft->peers; it != NULL; it = it->next)
     {
         if (it->group_number == g && it->peer_id == p)
         {
@@ -523,20 +529,20 @@ static Peer *find_peer(NGC_FT *ft, uint32_t g, uint32_t p)
     return NULL;
 }
 
-static Peer *get_peer(NGC_FT *ft, uint32_t g, uint32_t p)
+static ngcft_peer *ngcft_get_peer(NGCFT *ft, uint32_t g, uint32_t p)
 {
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer != NULL)
     {
         return peer;
     }
 
-    peer = (Peer *)calloc(1, sizeof(Peer));
+    peer = (ngcft_peer *)calloc(1, sizeof(ngcft_peer));
 
     if (peer == NULL)
     {
-        NGC_FT_LOG("out of memory allocating peer\n");
+        NGCFT_LOG("out of memory allocating peer\n");
         return NULL;
     }
 
@@ -547,9 +553,9 @@ static Peer *get_peer(NGC_FT *ft, uint32_t g, uint32_t p)
     return peer;
 }
 
-static Send_Transfer *find_send(Peer *peer, uint8_t tf)
+static ngcft_send_transfer *ngcft_find_send(ngcft_peer *peer, uint8_t tf)
 {
-    for (Send_Transfer *it = peer->sends; it != NULL; it = it->next)
+    for (ngcft_send_transfer *it = peer->sends; it != NULL; it = it->next)
     {
         if (it->transfer_id == tf)
         {
@@ -560,9 +566,9 @@ static Send_Transfer *find_send(Peer *peer, uint8_t tf)
     return NULL;
 }
 
-static Recv_Transfer *find_recv(Peer *peer, uint8_t tf)
+static ngcft_recv_transfer *ngcft_find_recv(ngcft_peer *peer, uint8_t tf)
 {
-    for (Recv_Transfer *it = peer->recvs; it != NULL; it = it->next)
+    for (ngcft_recv_transfer *it = peer->recvs; it != NULL; it = it->next)
     {
         if (it->transfer_id == tf)
         {
@@ -574,14 +580,14 @@ static Recv_Transfer *find_recv(Peer *peer, uint8_t tf)
 }
 
 /* Pick a free transfer id. We check BOTH directions so a local
- * ngc_ft_stop(id) is unambiguous whenever we can make it so. */
-static bool alloc_transfer_id(Peer *peer, uint8_t *out)
+ * ngcft_stop(id) is unambiguous whenever we can make it so. */
+static bool ngcft_alloc_transfer_id(ngcft_peer *peer, uint8_t *out)
 {
     for (uint32_t i = 0; i < 256; i++)
     {
         uint8_t id = (uint8_t)((peer->next_transfer_id + i) % 256);
 
-        if (find_send(peer, id) == NULL && find_recv(peer, id) == NULL)
+        if (ngcft_find_send(peer, id) == NULL && ngcft_find_recv(peer, id) == NULL)
         {
             peer->next_transfer_id = (uint8_t)((id + 1) % 256);
             *out = id;
@@ -592,9 +598,9 @@ static bool alloc_transfer_id(Peer *peer, uint8_t *out)
     return false;
 }
 
-static void free_send(Peer *peer, Send_Transfer *t)
+static void ngcft_free_send(ngcft_peer *peer, ngcft_send_transfer *t)
 {
-    Send_Transfer **link = &peer->sends;
+    ngcft_send_transfer **link = &peer->sends;
 
     while (*link != NULL)
     {
@@ -609,9 +615,9 @@ static void free_send(Peer *peer, Send_Transfer *t)
     }
 }
 
-static void free_recv(Peer *peer, Recv_Transfer *t)
+static void ngcft_free_recv(ngcft_peer *peer, ngcft_recv_transfer *t)
 {
-    Recv_Transfer **link = &peer->recvs;
+    ngcft_recv_transfer **link = &peer->recvs;
 
     while (*link != NULL)
     {
@@ -626,13 +632,13 @@ static void free_recv(Peer *peer, Recv_Transfer *t)
     }
 }
 
-static size_t count_inflight(const Send_Transfer *t)
+static size_t ngcft_count_inflight(const ngcft_send_transfer *t)
 {
     size_t n = 0;
 
-    for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+    for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
     {
-        if (t->slots[i].state != SLOT_FREE)
+        if (t->slots[i].state != NGCFT_SLOT_FREE)
         {
             n++;
         }
@@ -643,19 +649,19 @@ static size_t count_inflight(const Send_Transfer *t)
 
 /* Queue an "ended" notification. The event copies everything, so the
  * caller may free the transfer right afterwards. */
-static void enqueue_ended(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
-                          uint8_t tf, NGC_FT_End_Reason reason)
+static void ngcft_enqueue_ended(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
+                          uint8_t tf, NGCFT_End_Reason reason)
 {
     if (ft->cb_ended == NULL)
     {
         return;   /* nobody listening */
     }
 
-    Event *ev = new_event(EV_ENDED);
+    ngcft_event *ev = ngcft_new_event(NGCFT_EV_ENDED);
 
     if (ev == NULL)
     {
-        NGC_FT_LOG("out of memory: ended event dropped\n");
+        NGCFT_LOG("out of memory: ended event dropped\n");
         return;
     }
 
@@ -666,7 +672,7 @@ static void enqueue_ended(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->peer_id = p;
     ev->transfer_id = tf;
     ev->reason = reason;
-    enqueue_event(ft, ev);
+    ngcft_enqueue_event(ft, ev);
 }
 
 /* ================================================================== */
@@ -676,7 +682,7 @@ static void enqueue_ended(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
 /* Every handler gets the payload AFTER the leading id byte. Every
  * read is bounds-checked with the "if (len - pos < need)" pattern. */
 
-static void handle_request(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_request(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                            const uint8_t *data, size_t len)
 {
     size_t pos = 0;
@@ -686,27 +692,27 @@ static void handle_request(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    uint32_t kind = get_u32(data + pos);
+    uint32_t kind = ngcft_get_u32(data + pos);
     pos += 4;
     size_t id_size = len - pos;
 
-    if (id_size > NGC_FT_MAX_FILE_ID)
+    if (id_size > NGCFT_MAX_FILE_ID)
     {
-        NGC_FT_LOG("request: file_id too big, dropped\n");
+        NGCFT_LOG("request: file_id too big, dropped\n");
         return;
     }
 
     if (ft->cb_recv_request == NULL)
     {
-        NGC_FT_LOG("request: no callback registered\n");
+        NGCFT_LOG("request: no callback registered\n");
         return;
     }
 
-    Event *ev = new_event(EV_RECV_REQUEST);
+    ngcft_event *ev = ngcft_new_event(NGCFT_EV_RECV_REQUEST);
 
     if (ev == NULL)
     {
-        NGC_FT_LOG("out of memory: request event dropped\n");
+        NGCFT_LOG("out of memory: request event dropped\n");
         return;
     }
 
@@ -718,10 +724,10 @@ static void handle_request(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->file_kind = kind;
     ev->file_id_size = id_size;
     memcpy(ev->file_id, data + pos, id_size);
-    enqueue_event(ft, ev);
+    ngcft_enqueue_event(ft, ev);
 }
 
-static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                         const uint8_t *data, size_t len)
 {
     size_t pos = 0;
@@ -731,7 +737,7 @@ static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    uint32_t kind = get_u32(data + pos);
+    uint32_t kind = ngcft_get_u32(data + pos);
     pos += 4;
 
     if (len - pos < 8)
@@ -739,7 +745,7 @@ static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    uint64_t size = get_u64(data + pos);
+    uint64_t size = ngcft_get_u64(data + pos);
     pos += 8;
 
     if (len - pos < 1)
@@ -751,62 +757,62 @@ static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     pos += 1;
     size_t id_size = len - pos;
 
-    if (id_size > NGC_FT_MAX_FILE_ID)
+    if (id_size > NGCFT_MAX_FILE_ID)
     {
-        NGC_FT_LOG("init: file_id too big, dropped\n");
+        NGCFT_LOG("init: file_id too big, dropped\n");
         return;
     }
 
-    if (size == 0 || size > NGC_FT_MAX_FILE_SIZE)
+    if (size == 0 || size > NGCFT_MAX_FILE_SIZE)
     {
-        NGC_FT_LOG("init: bad file size, denying\n");
-        send_init_deny_pkt(tox, g, p, tf);
+        NGCFT_LOG("init: bad file size, denying\n");
+        ngcft_send_init_deny_pkt(tox, g, p, tf);
         return;
     }
 
-    Peer *peer = get_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_get_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Recv_Transfer *existing = find_recv(peer, tf);
+    ngcft_recv_transfer *existing = ngcft_find_recv(peer, tf);
 
     if (existing != NULL)
     {
-        if (existing->state == RECV_RECEIVING)
+        if (existing->state == NGCFT_RECV_RECEIVING)
         {
             /* Duplicate INIT (our ack was lost): ack again, do not
              * ask the app a second time. */
             existing->last_activity = ft->now;
-            send_init_ack_pkt(tox, g, p, tf);
+            ngcft_send_init_ack_pkt(tox, g, p, tf);
             return;
         }
 
-        if (existing->state == RECV_PENDING_ACCEPT)
+        if (existing->state == NGCFT_RECV_PENDING_ACCEPT)
         {
             /* The app decision is already queued. */
             return;
         }
 
-        /* RECV_DONE: the old transfer finished; this is a new one
+        /* NGCFT_RECV_DONE: the old transfer finished; this is a new one
          * reusing the id. Drop the old leftover and start fresh. */
-        free_recv(peer, existing);
+        ngcft_free_recv(peer, existing);
     }
 
     if (ft->cb_recv_init == NULL)
     {
-        NGC_FT_LOG("init: no callback registered, denying\n");
-        send_init_deny_pkt(tox, g, p, tf);
+        NGCFT_LOG("init: no callback registered, denying\n");
+        ngcft_send_init_deny_pkt(tox, g, p, tf);
         return;
     }
 
-    Recv_Transfer *t = (Recv_Transfer *)calloc(1, sizeof(Recv_Transfer));
+    ngcft_recv_transfer *t = (ngcft_recv_transfer *)calloc(1, sizeof(ngcft_recv_transfer));
 
     if (t == NULL)
     {
-        NGC_FT_LOG("out of memory allocating recv transfer\n");
+        NGCFT_LOG("out of memory allocating recv transfer\n");
         return;   /* sender will retry INIT */
     }
 
@@ -816,17 +822,17 @@ static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     t->file_id_size = id_size;
     memcpy(t->file_id, data + pos, id_size);
     t->file_size = size;
-    t->state = RECV_PENDING_ACCEPT;
+    t->state = NGCFT_RECV_PENDING_ACCEPT;
     t->last_activity = ft->now;
     t->next = peer->recvs;
     peer->recvs = t;
 
-    Event *ev = new_event(EV_RECV_INIT);
+    ngcft_event *ev = ngcft_new_event(NGCFT_EV_RECV_INIT);
 
     if (ev == NULL)
     {
-        NGC_FT_LOG("out of memory: init event dropped\n");
-        free_recv(peer, t);   /* sender will retry INIT */
+        NGCFT_LOG("out of memory: init event dropped\n");
+        ngcft_free_recv(peer, t);   /* sender will retry INIT */
         return;
     }
 
@@ -841,10 +847,10 @@ static void handle_init(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->offset = size;   /* file_size travels in the offset field */
     ev->file_id_size = id_size;
     memcpy(ev->file_id, data + pos, id_size);
-    enqueue_event(ft, ev);
+    ngcft_enqueue_event(ft, ev);
 }
 
-static void handle_init_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_init_ack(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                             const uint8_t *data, size_t len)
 {
     (void)tox;
@@ -854,26 +860,26 @@ static void handle_init_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Send_Transfer *t = find_send(peer, data[0]);
+    ngcft_send_transfer *t = ngcft_find_send(peer, data[0]);
 
-    if (t == NULL || t->state != SEND_INIT_SENT)
+    if (t == NULL || t->state != NGCFT_SEND_INIT_SENT)
     {
         return;
     }
 
-    t->state = SEND_SENDING;
+    t->state = NGCFT_SEND_SENDING;
     t->last_activity = ft->now;
     /* iterate() will now start pulling chunks from the app. */
 }
 
-static void handle_init_deny(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_init_deny(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                              const uint8_t *data, size_t len)
 {
     if (len < 1)
@@ -881,32 +887,32 @@ static void handle_init_deny(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Send_Transfer *t = find_send(peer, data[0]);
+    ngcft_send_transfer *t = ngcft_find_send(peer, data[0]);
 
-    if (t == NULL || t->state != SEND_INIT_SENT)
+    if (t == NULL || t->state != NGCFT_SEND_INIT_SENT)
     {
         return;
     }
 
-    enqueue_ended(ft, tox, g, p, t->transfer_id, NGC_FT_END_DENIED);
-    free_send(peer, t);
+    ngcft_enqueue_ended(ft, tox, g, p, t->transfer_id, NGCFT_END_DENIED);
+    ngcft_free_send(peer, t);
 }
 
 /* Deliver every chunk that is contiguous starting at next_seq_id.
- * On completion the transfer moves to RECV_DONE (it lingers to re-ack
+ * On completion the transfer moves to NGCFT_RECV_DONE (it lingers to re-ack
  * retransmits in case our final ack was lost). */
-static void deliver_recv(NGC_FT *ft, Tox *tox, Peer *peer, Recv_Transfer *t)
+static void ngcft_deliver_recv(NGCFT *ft, Tox *tox, ngcft_peer *peer, ngcft_recv_transfer *t)
 {
     for (;;)
     {
-        Recv_Slot *slot = &t->ring[t->next_seq_id % NGC_FT_MAX_WINDOW];
+        ngcft_recv_slot *slot = &t->ring[t->next_seq_id % NGCFT_MAX_WINDOW];
 
         if (!slot->used || slot->seq_id != t->next_seq_id)
         {
@@ -915,13 +921,13 @@ static void deliver_recv(NGC_FT *ft, Tox *tox, Peer *peer, Recv_Transfer *t)
 
         if (ft->cb_recv_data != NULL)
         {
-            Event *ev = new_event(EV_RECV_DATA);
+            ngcft_event *ev = ngcft_new_event(NGCFT_EV_RECV_DATA);
 
             if (ev == NULL)
             {
-                /* Out of memory: leave the chunk in the ring and try
+                /* Out of memory: ngcft_leave the chunk in the ring and try
                  * again on the next iterate. Nothing is lost. */
-                NGC_FT_LOG("out of memory: delivery postponed\n");
+                NGCFT_LOG("out of memory: delivery postponed\n");
                 return;
             }
 
@@ -934,7 +940,7 @@ static void deliver_recv(NGC_FT *ft, Tox *tox, Peer *peer, Recv_Transfer *t)
             ev->offset = t->received_bytes;
             ev->data_size = slot->data_size;
             memcpy(ev->data, slot->data, slot->data_size);
-            enqueue_event(ft, ev);
+            ngcft_enqueue_event(ft, ev);
         }
 
         slot->used = false;
@@ -944,9 +950,9 @@ static void deliver_recv(NGC_FT *ft, Tox *tox, Peer *peer, Recv_Transfer *t)
 
         if (t->received_bytes == t->file_size)
         {
-            enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
-                          t->transfer_id, NGC_FT_END_COMPLETED);
-            t->state = RECV_DONE;
+            ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                          t->transfer_id, NGCFT_END_COMPLETED);
+            t->state = NGCFT_RECV_DONE;
             return;
         }
     }
@@ -955,29 +961,29 @@ static void deliver_recv(NGC_FT *ft, Tox *tox, Peer *peer, Recv_Transfer *t)
 /* Remember a received seq id and send a bundled ack for the last few.
  * Called for new chunks AND for duplicates, so the sender always gets
  * fresh acks and stops retransmitting. */
-static void ack_received(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
-                         Recv_Transfer *t, uint16_t seq)
+static void ngcft_ack_received(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
+                         ngcft_recv_transfer *t, uint16_t seq)
 {
-    if (t->ack_count < ACK_BUNDLE)
+    if (t->ack_count < NGCFT_ACK_BUNDLE)
     {
         t->ack_ids[t->ack_count] = seq;
         t->ack_count++;
     }
     else
     {
-        for (size_t i = 0; i + 1 < ACK_BUNDLE; i++)
+        for (size_t i = 0; i + 1 < NGCFT_ACK_BUNDLE; i++)
         {
             t->ack_ids[i] = t->ack_ids[i + 1];
         }
 
-        t->ack_ids[ACK_BUNDLE - 1] = seq;
+        t->ack_ids[NGCFT_ACK_BUNDLE - 1] = seq;
     }
 
-    send_data_ack_pkt(tox, g, p, t->transfer_id, t->ack_ids, t->ack_count);
+    ngcft_send_data_ack_pkt(tox, g, p, t->transfer_id, t->ack_ids, t->ack_count);
     t->last_activity = ft->now;
 }
 
-static void handle_data(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_data(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                         const uint8_t *data, size_t len)
 {
     size_t pos = 0;
@@ -995,38 +1001,38 @@ static void handle_data(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         return;
     }
 
-    uint16_t seq = get_u16(data + pos);
+    uint16_t seq = ngcft_get_u16(data + pos);
     pos += 2;
     size_t payload = len - pos;
 
-    if (payload == 0 || payload > NGC_FT_CHUNK_SIZE)
+    if (payload == 0 || payload > NGCFT_CHUNK_SIZE)
     {
         return;
     }
 
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Recv_Transfer *t = find_recv(peer, tf);
+    ngcft_recv_transfer *t = ngcft_find_recv(peer, tf);
 
     if (t == NULL)
     {
         return;   /* unknown transfer */
     }
 
-    if (t->state == RECV_DONE)
+    if (t->state == NGCFT_RECV_DONE)
     {
         /* Retransmit after completion (our final ack was lost):
          * re-ack so the sender can finish too. */
-        ack_received(ft, tox, g, p, t, seq);
+        ngcft_ack_received(ft, tox, g, p, t, seq);
         return;
     }
 
-    if (t->state != RECV_RECEIVING)
+    if (t->state != NGCFT_RECV_RECEIVING)
     {
         return;   /* accept still pending */
     }
@@ -1036,11 +1042,11 @@ static void handle_data(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
      * wrap inside one transfer, so a plain comparison is safe). */
     if (seq < t->next_seq_id)
     {
-        ack_received(ft, tox, g, p, t, seq);
+        ngcft_ack_received(ft, tox, g, p, t, seq);
         return;
     }
 
-    Recv_Slot *slot = &t->ring[seq % NGC_FT_MAX_WINDOW];
+    ngcft_recv_slot *slot = &t->ring[seq % NGCFT_MAX_WINDOW];
 
     if (slot->used)
     {
@@ -1048,7 +1054,7 @@ static void handle_data(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         {
             /* Ring collision: should not happen with a well-behaved
              * sender (window <= ring size). Drop safely. */
-            NGC_FT_LOG("data: ring collision, dropped\n");
+            NGCFT_LOG("data: ring collision, dropped\n");
             return;
         }
 
@@ -1062,11 +1068,11 @@ static void handle_data(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         memcpy(slot->data, data + pos, payload);
     }
 
-    ack_received(ft, tox, g, p, t, seq);
-    deliver_recv(ft, tox, peer, t);
+    ngcft_ack_received(ft, tox, g, p, t, seq);
+    ngcft_deliver_recv(ft, tox, peer, t);
 }
 
-static void handle_data_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_data_ack(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                             const uint8_t *data, size_t len)
 {
     size_t pos = 0;
@@ -1081,22 +1087,22 @@ static void handle_data_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     size_t seq_bytes = len - pos;
 
     if (seq_bytes == 0 || (seq_bytes % 2) != 0
-        || (seq_bytes / 2) > NGC_FT_MAX_WINDOW)
+        || (seq_bytes / 2) > NGCFT_MAX_WINDOW)
     {
         return;
     }
 
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Send_Transfer *t = find_send(peer, tf);
+    ngcft_send_transfer *t = ngcft_find_send(peer, tf);
 
     if (t == NULL
-        || (t->state != SEND_SENDING && t->state != SEND_FINISHING))
+        || (t->state != NGCFT_SEND_SENDING && t->state != NGCFT_SEND_FINISHING))
     {
         return;
     }
@@ -1105,14 +1111,14 @@ static void handle_data_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
 
     while (pos < len)
     {
-        uint16_t seq = get_u16(data + pos);
+        uint16_t seq = ngcft_get_u16(data + pos);
         pos += 2;
 
-        for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+        for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
         {
-            Send_Slot *slot = &t->slots[i];
+            ngcft_send_slot *slot = &t->slots[i];
 
-            if (slot->state != SLOT_SENT || slot->seq_id != seq)
+            if (slot->state != NGCFT_SLOT_SENT || slot->seq_id != seq)
             {
                 continue;
             }
@@ -1146,7 +1152,7 @@ static void handle_data_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
                 t->srtt = 0.875f * t->srtt + 0.125f * rtt;
             }
 
-            slot->state = SLOT_FREE;
+            slot->state = NGCFT_SLOT_FREE;
 
             /* Gentle additive increase: one full window of acks
              * earns one more chunk of window. */
@@ -1163,14 +1169,14 @@ static void handle_data_ack(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
         }
     }
 
-    if (t->pulled_bytes == t->file_size && count_inflight(t) == 0)
+    if (t->pulled_bytes == t->file_size && ngcft_count_inflight(t) == 0)
     {
-        enqueue_ended(ft, tox, g, p, t->transfer_id, NGC_FT_END_COMPLETED);
-        free_send(peer, t);
+        ngcft_enqueue_ended(ft, tox, g, p, t->transfer_id, NGCFT_END_COMPLETED);
+        ngcft_free_send(peer, t);
     }
 }
 
-static void handle_stop(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
+static void ngcft_handle_stop(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
                         const uint8_t *data, size_t len)
 {
     if (len < 1)
@@ -1179,33 +1185,33 @@ static void handle_stop(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
     }
 
     uint8_t tf = data[0];
-    Peer *peer = find_peer(ft, g, p);
+    ngcft_peer *peer = ngcft_find_peer(ft, g, p);
 
     if (peer == NULL)
     {
         return;
     }
 
-    Send_Transfer *st = find_send(peer, tf);
+    ngcft_send_transfer *st = ngcft_find_send(peer, tf);
 
     if (st != NULL)
     {
-        enqueue_ended(ft, tox, g, p, tf, NGC_FT_END_STOPPED_REMOTE);
-        free_send(peer, st);
+        ngcft_enqueue_ended(ft, tox, g, p, tf, NGCFT_END_STOPPED_REMOTE);
+        ngcft_free_send(peer, st);
         return;
     }
 
-    Recv_Transfer *rt = find_recv(peer, tf);
+    ngcft_recv_transfer *rt = ngcft_find_recv(peer, tf);
 
     if (rt != NULL)
     {
-        /* A leftover RECV_DONE transfer already sent its ended event. */
-        if (rt->state != RECV_DONE)
+        /* A leftover NGCFT_RECV_DONE transfer already sent its ended event. */
+        if (rt->state != NGCFT_RECV_DONE)
         {
-            enqueue_ended(ft, tox, g, p, tf, NGC_FT_END_STOPPED_REMOTE);
+            ngcft_enqueue_ended(ft, tox, g, p, tf, NGCFT_END_STOPPED_REMOTE);
         }
 
-        free_recv(peer, rt);
+        ngcft_free_recv(peer, rt);
     }
 }
 
@@ -1213,7 +1219,7 @@ static void handle_stop(NGC_FT *ft, Tox *tox, uint32_t g, uint32_t p,
 /* 7. iterate (WITH the lock)                                          */
 /* ================================================================== */
 
-static float retransmit_timeout(const Send_Transfer *t, float give_up_timeout)
+static float ngcft_retransmit_timeout(const ngcft_send_transfer *t, float give_up_timeout)
 {
     float rto = 2.5f * t->srtt;
 
@@ -1234,22 +1240,22 @@ static float retransmit_timeout(const Send_Transfer *t, float give_up_timeout)
     return rto;
 }
 
-static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
-                                  Send_Transfer *t)
+static void ngcft_iterate_send_transfer(NGCFT *ft, Tox *tox, ngcft_peer *peer,
+                                  ngcft_send_transfer *t)
 {
-    if (t->state == SEND_INIT_SENT)
+    if (t->state == NGCFT_SEND_INIT_SENT)
     {
         if (ft->now - t->last_activity >= ft->options.init_retry_timeout)
         {
             if (t->inits_sent >= 3)
             {
-                enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
-                              t->transfer_id, NGC_FT_END_TIMEOUT);
-                free_send(peer, t);
+                ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                              t->transfer_id, NGCFT_END_TIMEOUT);
+                ngcft_free_send(peer, t);
                 return;
             }
 
-            send_init_pkt(tox, peer->group_number, peer->peer_id, t);
+            ngcft_send_init_pkt(tox, peer->group_number, peer->peer_id, t);
             t->inits_sent++;
             t->last_activity = ft->now;
         }
@@ -1260,9 +1266,9 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
     /* SENDING or FINISHING */
     if (ft->now - t->last_activity >= ft->options.give_up_timeout)
     {
-        enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
-                      t->transfer_id, NGC_FT_END_TIMEOUT);
-        free_send(peer, t);
+        ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                      t->transfer_id, NGCFT_END_TIMEOUT);
+        ngcft_free_send(peer, t);
         return;
     }
 
@@ -1274,16 +1280,16 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
 
     if (t->srtt > 0.0f)
     {
-        rto = retransmit_timeout(t, ft->options.give_up_timeout);
+        rto = ngcft_retransmit_timeout(t, ft->options.give_up_timeout);
     }
 
-    for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+    for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
     {
-        Send_Slot *slot = &t->slots[i];
+        ngcft_send_slot *slot = &t->slots[i];
 
-        if (slot->state == SLOT_SENT && ft->now - slot->sent_at > rto)
+        if (slot->state == NGCFT_SLOT_SENT && ft->now - slot->sent_at > rto)
         {
-            send_data_pkt(tox, peer->group_number, peer->peer_id,
+            ngcft_send_data_pkt(tox, peer->group_number, peer->peer_id,
                           t->transfer_id, slot->seq_id,
                           slot->data, slot->data_size);
             slot->sent_at = ft->now;
@@ -1304,34 +1310,34 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
      *
      * IMPORTANT: we limit the SPAN of outstanding sequence numbers,
      * not just their count. The receiver buffers out-of-order chunks
-     * in a ring of NGC_FT_MAX_WINDOW slots indexed by (seq % ring).
+     * in a ring of NGCFT_MAX_WINDOW slots indexed by (seq % ring).
      * If one early chunk stays lost while later ones are acked, a
      * count-only window would keep pulling new seqs forever and the
      * receiver's ring would overflow (collisions -> deadlock).
      * Every seq below the oldest unacked one is acked, hence received,
      * hence already delivered in order - so the receiver's undelivered
      * span is always within [oldest_unacked, next_seq_id). */
-    if (t->state == SEND_SENDING && ft->cb_send_data != NULL)
+    if (t->state == NGCFT_SEND_SENDING && ft->cb_send_data != NULL)
     {
         uint16_t min_unacked = t->next_seq_id;
 
-        for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+        for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
         {
-            if (t->slots[i].state != SLOT_FREE && t->slots[i].seq_id < min_unacked)
+            if (t->slots[i].state != NGCFT_SLOT_FREE && t->slots[i].seq_id < min_unacked)
             {
                 min_unacked = t->slots[i].seq_id;
             }
         }
 
-        while (count_inflight(t) < t->window
-               && (uint16_t)(t->next_seq_id - min_unacked) < NGC_FT_MAX_WINDOW
+        while (ngcft_count_inflight(t) < t->window
+               && (uint16_t)(t->next_seq_id - min_unacked) < NGCFT_MAX_WINDOW
                && t->pulled_bytes < t->file_size)
         {
-            Send_Slot *slot = NULL;
+            ngcft_send_slot *slot = NULL;
 
-            for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+            for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
             {
-                if (t->slots[i].state == SLOT_FREE)
+                if (t->slots[i].state == NGCFT_SLOT_FREE)
                 {
                     slot = &t->slots[i];
                     break;
@@ -1344,18 +1350,18 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
             }
 
             uint64_t left = t->file_size - t->pulled_bytes;
-            size_t chunk = NGC_FT_CHUNK_SIZE;
+            size_t chunk = NGCFT_CHUNK_SIZE;
 
             if (left < chunk)
             {
                 chunk = (size_t)left;
             }
 
-            Event *ev = new_event(EV_SEND_DATA);
+            ngcft_event *ev = ngcft_new_event(NGCFT_EV_SEND_DATA);
 
             if (ev == NULL)
             {
-                NGC_FT_LOG("out of memory: pull postponed\n");
+                NGCFT_LOG("out of memory: pull postponed\n");
                 break;   /* retry next iterate */
             }
 
@@ -1370,9 +1376,9 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
             ev->offset = t->pulled_bytes;
             ev->data_size = chunk;
             /* ev->data stays zeroed until the app fills it. */
-            enqueue_event(ft, ev);
+            ngcft_enqueue_event(ft, ev);
 
-            slot->state = SLOT_FILLING;
+            slot->state = NGCFT_SLOT_FILLING;
             slot->seq_id = t->next_seq_id;
             slot->data_size = chunk;
             t->next_seq_id++;
@@ -1381,19 +1387,19 @@ static void iterate_send_transfer(NGC_FT *ft, Tox *tox, Peer *peer,
 
         if (t->pulled_bytes == t->file_size)
         {
-            t->state = SEND_FINISHING;
+            t->state = NGCFT_SEND_FINISHING;
         }
     }
 
-    if (t->state == SEND_FINISHING && count_inflight(t) == 0)
+    if (t->state == NGCFT_SEND_FINISHING && ngcft_count_inflight(t) == 0)
     {
-        enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
-                      t->transfer_id, NGC_FT_END_COMPLETED);
-        free_send(peer, t);
+        ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                      t->transfer_id, NGCFT_END_COMPLETED);
+        ngcft_free_send(peer, t);
     }
 }
 
-static void iterate_locked(NGC_FT *ft, Tox *tox, float time_delta)
+static void ngcft_iterate_locked(NGCFT *ft, Tox *tox, float time_delta)
 {
     if (tox == NULL)
     {
@@ -1414,51 +1420,51 @@ static void iterate_locked(NGC_FT *ft, Tox *tox, float time_delta)
 
     ft->now += time_delta;
 
-    for (Peer *peer = ft->peers; peer != NULL; peer = peer->next)
+    for (ngcft_peer *peer = ft->peers; peer != NULL; peer = peer->next)
     {
         /* Capture next BEFORE the body: the body may free the node. */
-        Send_Transfer *st = peer->sends;
+        ngcft_send_transfer *st = peer->sends;
 
         while (st != NULL)
         {
-            Send_Transfer *next = st->next;
-            iterate_send_transfer(ft, tox, peer, st);
+            ngcft_send_transfer *next = st->next;
+            ngcft_iterate_send_transfer(ft, tox, peer, st);
             st = next;
         }
 
-        Recv_Transfer *rt = peer->recvs;
+        ngcft_recv_transfer *rt = peer->recvs;
 
         while (rt != NULL)
         {
-            Recv_Transfer *next = rt->next;
+            ngcft_recv_transfer *next = rt->next;
 
-            if (rt->state == RECV_PENDING_ACCEPT)
+            if (rt->state == NGCFT_RECV_PENDING_ACCEPT)
             {
                 /* The app never answered (or events were lost). */
                 if (ft->now - rt->last_activity >= ft->options.give_up_timeout)
                 {
-                    free_recv(peer, rt);
+                    ngcft_free_recv(peer, rt);
                 }
             }
-            else if (rt->state == RECV_RECEIVING)
+            else if (rt->state == NGCFT_RECV_RECEIVING)
             {
                 /* Retry deliveries postponed by OOM, then check age. */
-                deliver_recv(ft, tox, peer, rt);
+                ngcft_deliver_recv(ft, tox, peer, rt);
 
-                if (rt->state == RECV_RECEIVING
+                if (rt->state == NGCFT_RECV_RECEIVING
                     && ft->now - rt->last_activity >= ft->options.give_up_timeout)
                 {
-                    enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
-                                  rt->transfer_id, NGC_FT_END_TIMEOUT);
-                    free_recv(peer, rt);
+                    ngcft_enqueue_ended(ft, tox, peer->group_number, peer->peer_id,
+                                  rt->transfer_id, NGCFT_END_TIMEOUT);
+                    ngcft_free_recv(peer, rt);
                 }
             }
             else
             {
-                /* RECV_DONE: linger finished, clean up the leftover. */
+                /* NGCFT_RECV_DONE: linger finished, clean up the leftover. */
                 if (ft->now - rt->last_activity >= ft->options.give_up_timeout)
                 {
-                    free_recv(peer, rt);
+                    ngcft_free_recv(peer, rt);
                 }
             }
 
@@ -1474,30 +1480,30 @@ static void iterate_locked(NGC_FT *ft, Tox *tox, float time_delta)
 /* After recv_init_cb returned: apply the accept/deny decision.
  * Re-validate everything: the transfer may be gone (stopped, timed
  * out) or the id may have been reused (generation check). */
-static void complete_recv_init(NGC_FT *ft, const Event *ev, bool accept)
+static void ngcft_complete_recv_init(NGCFT *ft, const ngcft_event *ev, bool accept)
 {
     pthread_mutex_lock(&ft->lock);
-    Peer *peer = find_peer(ft, ev->group_number, ev->peer_id);
+    ngcft_peer *peer = ngcft_find_peer(ft, ev->group_number, ev->peer_id);
 
     if (peer != NULL)
     {
-        Recv_Transfer *t = find_recv(peer, ev->transfer_id);
+        ngcft_recv_transfer *t = ngcft_find_recv(peer, ev->transfer_id);
 
         if (t != NULL && t->generation == ev->generation
-            && t->state == RECV_PENDING_ACCEPT)
+            && t->state == NGCFT_RECV_PENDING_ACCEPT)
         {
             if (accept)
             {
-                t->state = RECV_RECEIVING;
+                t->state = NGCFT_RECV_RECEIVING;
                 t->last_activity = ft->now;
-                send_init_ack_pkt(ev->tox, ev->group_number, ev->peer_id,
+                ngcft_send_init_ack_pkt(ev->tox, ev->group_number, ev->peer_id,
                                   ev->transfer_id);
             }
             else
             {
-                send_init_deny_pkt(ev->tox, ev->group_number, ev->peer_id,
+                ngcft_send_init_deny_pkt(ev->tox, ev->group_number, ev->peer_id,
                                    ev->transfer_id);
-                free_recv(peer, t);
+                ngcft_free_recv(peer, t);
             }
         }
     }
@@ -1507,27 +1513,27 @@ static void complete_recv_init(NGC_FT *ft, const Event *ev, bool accept)
 
 /* After send_data_cb filled the buffer: put the bytes into the slot
  * and send them. Same re-validation as above. */
-static void complete_send_data(NGC_FT *ft, const Event *ev)
+static void ngcft_complete_send_data(NGCFT *ft, const ngcft_event *ev)
 {
     pthread_mutex_lock(&ft->lock);
-    Peer *peer = find_peer(ft, ev->group_number, ev->peer_id);
+    ngcft_peer *peer = ngcft_find_peer(ft, ev->group_number, ev->peer_id);
 
     if (peer != NULL)
     {
-        Send_Transfer *t = find_send(peer, ev->transfer_id);
+        ngcft_send_transfer *t = ngcft_find_send(peer, ev->transfer_id);
 
         if (t != NULL && t->generation == ev->generation)
         {
-            for (size_t i = 0; i < NGC_FT_MAX_WINDOW; i++)
+            for (size_t i = 0; i < NGCFT_MAX_WINDOW; i++)
             {
-                Send_Slot *slot = &t->slots[i];
+                ngcft_send_slot *slot = &t->slots[i];
 
-                if (slot->state == SLOT_FILLING && slot->seq_id == ev->seq_id)
+                if (slot->state == NGCFT_SLOT_FILLING && slot->seq_id == ev->seq_id)
                 {
                     memcpy(slot->data, ev->data, slot->data_size);
-                    slot->state = SLOT_SENT;
+                    slot->state = NGCFT_SLOT_SENT;
                     slot->sent_at = ft->now;
-                    send_data_pkt(ev->tox, ev->group_number, ev->peer_id,
+                    ngcft_send_data_pkt(ev->tox, ev->group_number, ev->peer_id,
                                   ev->transfer_id, slot->seq_id,
                                   slot->data, slot->data_size);
                     break;
@@ -1542,7 +1548,7 @@ static void complete_send_data(NGC_FT *ft, const Event *ev)
 /* Fire one event. The lock is NOT held while user code runs; we only
  * take it briefly to mark "in callback" (so kill() can detect and
  * refuse a kill-from-callback instead of deadlocking). */
-static void fire_event(NGC_FT *ft, Event *ev)
+static void ngcft_fire_event(NGCFT *ft, ngcft_event *ev)
 {
     pthread_mutex_lock(&ft->lock);
     ft->in_callback = true;
@@ -1551,7 +1557,7 @@ static void fire_event(NGC_FT *ft, Event *ev)
 
     switch (ev->kind)
     {
-        case EV_RECV_REQUEST:
+        case NGCFT_EV_RECV_REQUEST:
         {
             if (ev->cb.recv_request != NULL)
             {
@@ -1563,7 +1569,7 @@ static void fire_event(NGC_FT *ft, Event *ev)
             break;
         }
 
-        case EV_RECV_INIT:
+        case NGCFT_EV_RECV_INIT:
         {
             bool accept = false;
 
@@ -1576,11 +1582,11 @@ static void fire_event(NGC_FT *ft, Event *ev)
                                           ev->user_data);
             }
 
-            complete_recv_init(ft, ev, accept);
+            ngcft_complete_recv_init(ft, ev, accept);
             break;
         }
 
-        case EV_SEND_DATA:
+        case NGCFT_EV_SEND_DATA:
         {
             if (ev->cb.send_data != NULL)
             {
@@ -1589,11 +1595,11 @@ static void fire_event(NGC_FT *ft, Event *ev)
                                  ev->data_size, ev->user_data);
             }
 
-            complete_send_data(ft, ev);
+            ngcft_complete_send_data(ft, ev);
             break;
         }
 
-        case EV_RECV_DATA:
+        case NGCFT_EV_RECV_DATA:
         {
             if (ev->cb.recv_data != NULL)
             {
@@ -1605,7 +1611,7 @@ static void fire_event(NGC_FT *ft, Event *ev)
             break;
         }
 
-        case EV_ENDED:
+        case NGCFT_EV_ENDED:
         {
             if (ev->cb.ended != NULL)
             {
@@ -1616,7 +1622,7 @@ static void fire_event(NGC_FT *ft, Event *ev)
             break;
         }
 
-        case EV_CUSTOM_PACKET:
+        case NGCFT_EV_CUSTOM_PACKET:
         {
             if (ev->cb.custom != NULL)
             {
@@ -1630,7 +1636,7 @@ static void fire_event(NGC_FT *ft, Event *ev)
 
         default:
         {
-            NGC_FT_LOG("unknown event kind %d\n", (int)ev->kind);
+            NGCFT_LOG("unknown event kind %d\n", (int)ev->kind);
             break;
         }
     }
@@ -1644,18 +1650,18 @@ static void fire_event(NGC_FT *ft, Event *ev)
 /* 9. public API                                                       */
 /* ================================================================== */
 
-NGC_FT *ngc_ft_new(const NGC_FT_Options *options)
+NGCFT *ngcft_new(const NGCFT_Options *options)
 {
-    NGC_FT *ft = (NGC_FT *)calloc(1, sizeof(NGC_FT));
+    NGCFT *ft = (NGCFT *)calloc(1, sizeof(NGCFT));
 
     if (ft == NULL)
     {
         return NULL;
     }
 
-    ft->options.init_retry_timeout = DEFAULT_INIT_RETRY;
-    ft->options.give_up_timeout = DEFAULT_GIVE_UP;
-    ft->options.max_window_chunks = DEFAULT_WINDOW;
+    ft->options.init_retry_timeout = NGCFT_DEFAULT_INIT_RETRY;
+    ft->options.give_up_timeout = NGCFT_DEFAULT_GIVE_UP;
+    ft->options.max_window_chunks = NGCFT_DEFAULT_WINDOW;
 
     if (options != NULL)
     {
@@ -1675,9 +1681,9 @@ NGC_FT *ngc_ft_new(const NGC_FT_Options *options)
         }
     }
 
-    if (ft->options.max_window_chunks > NGC_FT_MAX_WINDOW)
+    if (ft->options.max_window_chunks > NGCFT_MAX_WINDOW)
     {
-        ft->options.max_window_chunks = NGC_FT_MAX_WINDOW;
+        ft->options.max_window_chunks = NGCFT_MAX_WINDOW;
     }
 
     ft->next_generation = 1;
@@ -1698,7 +1704,7 @@ NGC_FT *ngc_ft_new(const NGC_FT_Options *options)
     return ft;
 }
 
-void ngc_ft_kill(NGC_FT *ft)
+void ngcft_kill(NGCFT *ft)
 {
     if (ft == NULL)
     {
@@ -1711,7 +1717,7 @@ void ngc_ft_kill(NGC_FT *ft)
     if (ft->in_callback && pthread_equal(ft->callback_thread, pthread_self()))
     {
         pthread_mutex_unlock(&ft->lock);
-        NGC_FT_LOG("kill() from inside a callback was refused\n");
+        NGCFT_LOG("kill() from inside a callback was refused\n");
         return;
     }
 
@@ -1723,22 +1729,22 @@ void ngc_ft_kill(NGC_FT *ft)
     }
 
     /* Nobody is inside the API anymore: free everything. */
-    Peer *peer = ft->peers;
+    ngcft_peer *peer = ft->peers;
 
     while (peer != NULL)
     {
-        Peer *next_peer = peer->next;
+        ngcft_peer *next_peer = peer->next;
 
         while (peer->sends != NULL)
         {
-            Send_Transfer *t = peer->sends;
+            ngcft_send_transfer *t = peer->sends;
             peer->sends = t->next;
             free(t);
         }
 
         while (peer->recvs != NULL)
         {
-            Recv_Transfer *t = peer->recvs;
+            ngcft_recv_transfer *t = peer->recvs;
             peer->recvs = t->next;
             free(t);
         }
@@ -1747,11 +1753,11 @@ void ngc_ft_kill(NGC_FT *ft)
         peer = next_peer;
     }
 
-    Event *ev = ft->queue_head;
+    ngcft_event *ev = ft->queue_head;
 
     while (ev != NULL)
     {
-        Event *next_ev = ev->next;
+        ngcft_event *next_ev = ev->next;
         free(ev);
         ev = next_ev;
     }
@@ -1763,9 +1769,9 @@ void ngc_ft_kill(NGC_FT *ft)
 }
 
 /* The five setters share one pattern, so they are tiny. */
-void ngc_ft_set_recv_request_cb(NGC_FT *ft, ngc_ft_recv_request_cb *cb, void *user_data)
+void ngcft_set_recv_request_cb(NGCFT *ft, ngcft_recv_request_cb *cb, void *user_data)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -1774,12 +1780,12 @@ void ngc_ft_set_recv_request_cb(NGC_FT *ft, ngc_ft_recv_request_cb *cb, void *us
     ft->cb_recv_request = cb;
     ft->ud_recv_request = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
 }
 
-void ngc_ft_set_recv_init_cb(NGC_FT *ft, ngc_ft_recv_init_cb *cb, void *user_data)
+void ngcft_set_recv_init_cb(NGCFT *ft, ngcft_recv_init_cb *cb, void *user_data)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -1788,12 +1794,12 @@ void ngc_ft_set_recv_init_cb(NGC_FT *ft, ngc_ft_recv_init_cb *cb, void *user_dat
     ft->cb_recv_init = cb;
     ft->ud_recv_init = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
 }
 
-void ngc_ft_set_send_data_cb(NGC_FT *ft, ngc_ft_send_data_cb *cb, void *user_data)
+void ngcft_set_send_data_cb(NGCFT *ft, ngcft_send_data_cb *cb, void *user_data)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -1802,12 +1808,12 @@ void ngc_ft_set_send_data_cb(NGC_FT *ft, ngc_ft_send_data_cb *cb, void *user_dat
     ft->cb_send_data = cb;
     ft->ud_send_data = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
 }
 
-void ngc_ft_set_recv_data_cb(NGC_FT *ft, ngc_ft_recv_data_cb *cb, void *user_data)
+void ngcft_set_recv_data_cb(NGCFT *ft, ngcft_recv_data_cb *cb, void *user_data)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -1816,12 +1822,12 @@ void ngc_ft_set_recv_data_cb(NGC_FT *ft, ngc_ft_recv_data_cb *cb, void *user_dat
     ft->cb_recv_data = cb;
     ft->ud_recv_data = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
 }
 
-void ngc_ft_set_ended_cb(NGC_FT *ft, ngc_ft_ended_cb *cb, void *user_data)
+void ngcft_set_ended_cb(NGCFT *ft, ngcft_ended_cb *cb, void *user_data)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -1830,13 +1836,13 @@ void ngc_ft_set_ended_cb(NGC_FT *ft, ngc_ft_ended_cb *cb, void *user_data)
     ft->cb_ended = cb;
     ft->ud_ended = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
 }
 
-bool ngc_ft_request(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+bool ngcft_request(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return false;
     }
@@ -1844,25 +1850,25 @@ bool ngc_ft_request(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_i
     pthread_mutex_lock(&ft->lock);
     bool ok = false;
 
-    if (tox != NULL && file_id_size <= NGC_FT_MAX_FILE_ID
+    if (tox != NULL && file_id_size <= NGCFT_MAX_FILE_ID
         && (file_id != NULL || file_id_size == 0))
     {
-        send_request_pkt(tox, group_number, peer_id, file_kind,
+        ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
                          file_id, file_id_size);
         ok = true;
     }
 
     pthread_mutex_unlock(&ft->lock);
-    dispatch_events(ft);
-    leave(ft);
+    ngcft_dispatch_events(ft);
+    ngcft_leave(ft);
     return ok;
 }
 
-bool ngc_ft_start(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                   uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
                   uint64_t file_size, uint8_t *out_transfer_id)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return false;
     }
@@ -1870,13 +1876,13 @@ bool ngc_ft_start(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     pthread_mutex_lock(&ft->lock);
     bool ok = false;
 
-    if (tox == NULL || file_id_size > NGC_FT_MAX_FILE_ID
+    if (tox == NULL || file_id_size > NGCFT_MAX_FILE_ID
         || (file_id == NULL && file_id_size > 0)
-        || file_size == 0 || file_size > NGC_FT_MAX_FILE_SIZE)
+        || file_size == 0 || file_size > NGCFT_MAX_FILE_SIZE)
     {
         pthread_mutex_unlock(&ft->lock);
-        dispatch_events(ft);
-        leave(ft);
+        ngcft_dispatch_events(ft);
+        ngcft_leave(ft);
         return false;
     }
 
@@ -1886,22 +1892,22 @@ bool ngc_ft_start(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
 
     if (qerr != TOX_ERR_GROUP_PEER_QUERY_OK || conn == TOX_CONNECTION_NONE)
     {
-        NGC_FT_LOG("start: peer offline or unknown\n");
+        NGCFT_LOG("start: peer offline or unknown\n");
         pthread_mutex_unlock(&ft->lock);
-        dispatch_events(ft);
-        leave(ft);
+        ngcft_dispatch_events(ft);
+        ngcft_leave(ft);
         return false;
     }
 
-    Peer *peer = get_peer(ft, group_number, peer_id);
+    ngcft_peer *peer = ngcft_get_peer(ft, group_number, peer_id);
 
     if (peer != NULL)
     {
         uint8_t tf = 0;
 
-        if (alloc_transfer_id(peer, &tf))
+        if (ngcft_alloc_transfer_id(peer, &tf))
         {
-            Send_Transfer *t = (Send_Transfer *)calloc(1, sizeof(Send_Transfer));
+            ngcft_send_transfer *t = (ngcft_send_transfer *)calloc(1, sizeof(ngcft_send_transfer));
 
             if (t != NULL)
             {
@@ -1916,14 +1922,14 @@ bool ngc_ft_start(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                 }
 
                 t->file_size = file_size;
-                t->state = SEND_INIT_SENT;
+                t->state = NGCFT_SEND_INIT_SENT;
                 t->inits_sent = 1;
                 t->last_activity = ft->now;
                 t->window = 2;
                 t->next = peer->sends;
                 peer->sends = t;
 
-                send_init_pkt(tox, group_number, peer_id, t);
+                ngcft_send_init_pkt(tox, group_number, peer_id, t);
 
                 if (out_transfer_id != NULL)
                 {
@@ -1934,25 +1940,25 @@ bool ngc_ft_start(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
             }
             else
             {
-                NGC_FT_LOG("out of memory allocating send transfer\n");
+                NGCFT_LOG("out of memory allocating send transfer\n");
             }
         }
         else
         {
-            NGC_FT_LOG("start: no free transfer id\n");
+            NGCFT_LOG("start: no free transfer id\n");
         }
     }
 
     pthread_mutex_unlock(&ft->lock);
-    dispatch_events(ft);
-    leave(ft);
+    ngcft_dispatch_events(ft);
+    ngcft_leave(ft);
     return ok;
 }
 
-bool ngc_ft_stop(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
+bool ngcft_stop(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                  uint8_t transfer_id, uint8_t reason)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return false;
     }
@@ -1962,31 +1968,31 @@ bool ngc_ft_stop(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
 
     if (tox != NULL)
     {
-        Peer *peer = find_peer(ft, group_number, peer_id);
+        ngcft_peer *peer = ngcft_find_peer(ft, group_number, peer_id);
 
         if (peer != NULL)
         {
             /* Send direction first, then receive direction. */
-            Send_Transfer *st = find_send(peer, transfer_id);
+            ngcft_send_transfer *st = ngcft_find_send(peer, transfer_id);
 
             if (st != NULL)
             {
-                send_stop_pkt(tox, group_number, peer_id, transfer_id, reason);
-                enqueue_ended(ft, tox, group_number, peer_id, transfer_id,
-                              NGC_FT_END_STOPPED_LOCAL);
-                free_send(peer, st);
+                ngcft_send_stop_pkt(tox, group_number, peer_id, transfer_id, reason);
+                ngcft_enqueue_ended(ft, tox, group_number, peer_id, transfer_id,
+                              NGCFT_END_STOPPED_LOCAL);
+                ngcft_free_send(peer, st);
                 ok = true;
             }
             else
             {
-                Recv_Transfer *rt = find_recv(peer, transfer_id);
+                ngcft_recv_transfer *rt = ngcft_find_recv(peer, transfer_id);
 
                 if (rt != NULL)
                 {
-                    send_stop_pkt(tox, group_number, peer_id, transfer_id, reason);
-                    enqueue_ended(ft, tox, group_number, peer_id, transfer_id,
-                                  NGC_FT_END_STOPPED_LOCAL);
-                    free_recv(peer, rt);
+                    ngcft_send_stop_pkt(tox, group_number, peer_id, transfer_id, reason);
+                    ngcft_enqueue_ended(ft, tox, group_number, peer_id, transfer_id,
+                                  NGCFT_END_STOPPED_LOCAL);
+                    ngcft_free_recv(peer, rt);
                     ok = true;
                 }
             }
@@ -1994,31 +2000,31 @@ bool ngc_ft_stop(NGC_FT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     }
 
     pthread_mutex_unlock(&ft->lock);
-    dispatch_events(ft);
-    leave(ft);
+    ngcft_dispatch_events(ft);
+    ngcft_leave(ft);
     return ok;
 }
 
-void ngc_ft_iterate(NGC_FT *ft, Tox *tox, float time_delta)
+void ngcft_iterate(NGCFT *ft, Tox *tox, float time_delta)
 {
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
 
     pthread_mutex_lock(&ft->lock);
-    iterate_locked(ft, tox, time_delta);
+    ngcft_iterate_locked(ft, tox, time_delta);
     pthread_mutex_unlock(&ft->lock);
-    dispatch_events(ft);
-    leave(ft);
+    ngcft_dispatch_events(ft);
+    ngcft_leave(ft);
 }
 
-void ngc_ft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
+void ngcft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
                  const uint8_t *data, size_t length, void *user_data)
 {
-    NGC_FT *ft = (NGC_FT *)user_data;
+    NGCFT *ft = (NGCFT *)user_data;
 
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return;
     }
@@ -2033,45 +2039,45 @@ void ngc_ft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
         switch (id)
         {
-            case PKT_REQUEST:
+            case NGCFT_PKT_REQUEST:
             {
-                handle_request(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_request(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_INIT:
+            case NGCFT_PKT_INIT:
             {
-                handle_init(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_init(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_INIT_ACK:
+            case NGCFT_PKT_INIT_ACK:
             {
-                handle_init_ack(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_init_ack(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_DATA:
+            case NGCFT_PKT_DATA:
             {
-                handle_data(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_data(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_DATA_ACK:
+            case NGCFT_PKT_DATA_ACK:
             {
-                handle_data_ack(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_data_ack(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_STOP:
+            case NGCFT_PKT_STOP:
             {
-                handle_stop(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_stop(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
-            case PKT_INIT_DENY:
+            case NGCFT_PKT_INIT_DENY:
             {
-                handle_init_deny(ft, tox, group_number, peer_id, payload, payload_len);
+                ngcft_handle_init_deny(ft, tox, group_number, peer_id, payload, payload_len);
                 break;
             }
 
@@ -2079,11 +2085,11 @@ void ngc_ft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
             {
                 /* The old tox_ngc_ext demux feature: hand unknown ids
                  * to a registered handler, as a queued event. */
-                ngc_ft_packet_cb *cb = ft->packet_handlers[id];
+                ngcft_packet_cb *cb = ft->packet_handlers[id];
 
-                if (cb != NULL && payload_len <= NGC_FT_MAX_PACKET)
+                if (cb != NULL && payload_len <= NGCFT_MAX_PACKET)
                 {
-                    Event *ev = new_event(EV_CUSTOM_PACKET);
+                    ngcft_event *ev = ngcft_new_event(NGCFT_EV_CUSTOM_PACKET);
 
                     if (ev != NULL)
                     {
@@ -2095,7 +2101,7 @@ void ngc_ft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
                         ev->packet_id = id;
                         ev->data_size = payload_len;
                         memcpy(ev->data, payload, payload_len);
-                        enqueue_event(ft, ev);
+                        ngcft_enqueue_event(ft, ev);
                     }
                 }
 
@@ -2105,19 +2111,19 @@ void ngc_ft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
     }
 
     pthread_mutex_unlock(&ft->lock);
-    dispatch_events(ft);
-    leave(ft);
+    ngcft_dispatch_events(ft);
+    ngcft_leave(ft);
 }
 
-bool ngc_ft_set_packet_handler(NGC_FT *ft, uint8_t packet_id,
-                               ngc_ft_packet_cb *cb, void *user_data)
+bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id,
+                               ngcft_packet_cb *cb, void *user_data)
 {
-    if (packet_id == 0x00 || (packet_id >= PKT_REQUEST && packet_id <= PKT_INIT_DENY))
+    if (packet_id == 0x00 || (packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_INIT_DENY))
     {
         return false;   /* reserved for the transfer engine */
     }
 
-    if (!enter(ft))
+    if (!ngcft_enter(ft))
     {
         return false;
     }
@@ -2126,6 +2132,6 @@ bool ngc_ft_set_packet_handler(NGC_FT *ft, uint8_t packet_id,
     ft->packet_handlers[packet_id] = cb;
     ft->packet_ud[packet_id] = user_data;
     pthread_mutex_unlock(&ft->lock);
-    leave(ft);
+    ngcft_leave(ft);
     return true;
 }
