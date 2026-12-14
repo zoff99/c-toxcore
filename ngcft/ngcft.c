@@ -1902,9 +1902,22 @@ bool ngcft_request(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     if (tox != NULL && file_id_size <= NGCFT_MAX_FILE_ID
         && (file_id != NULL || file_id_size == 0))
     {
-        ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
-                         file_id, file_id_size);
-        ok = true;
+        /* same peer check as ngcft_start: a request to an unknown or
+         * offline peer (e.g. a deleted group) must fail, not vanish */
+        Tox_Err_Group_Peer_Query qerr;
+        Tox_Connection conn =
+            tox_group_peer_get_connection_status(tox, group_number, peer_id, &qerr);
+
+        if (qerr == TOX_ERR_GROUP_PEER_QUERY_OK && conn != TOX_CONNECTION_NONE)
+        {
+            ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
+                             file_id, file_id_size);
+            ok = true;
+        }
+        else
+        {
+            NGCFT_LOG("request: peer offline or unknown\n");
+        }
     }
 
     pthread_mutex_unlock(&ft->lock);
