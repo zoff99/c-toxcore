@@ -39,12 +39,24 @@
 #ifndef NGCFT_H
 #define NGCFT_H
 
-/* In-tree (and inside the toxcore amalgamation) the tox API lives at
- * ../toxcore/tox.h; the amalgamation generator strips quoted includes.
- * Define NGCFT_STANDALONE when building this module outside the toxcore
- * tree against an installed <tox/tox.h>. */
+/* Pick the tox API header for the three places this file can live:
+ * - amalgamation: tox.h content was already concatenated above this
+ *   file (its include guard is set), so there is nothing to include;
+ *   the generator also strips quoted includes.
+ * - in-tree: "../toxcore/tox.h" exists next to the ngcft/ folder.
+ * - installed as <tox/ngcft.h>: the relative path does not exist, so
+ *   fall back to the installed <tox/tox.h>.
+ * NGCFT_STANDALONE forces the installed header explicitly. */
 #if defined(NGCFT_STANDALONE)
 #include <tox/tox.h>
+#elif defined(C_TOXCORE_TOXCORE_TOX_H)
+/* amalgamation: tox.h is already part of this translation unit */
+#elif defined(__has_include)
+#if __has_include("../toxcore/tox.h")
+#include "../toxcore/tox.h"
+#else
+#include <tox/tox.h>
+#endif
 #else
 #include "../toxcore/tox.h"
 #endif
