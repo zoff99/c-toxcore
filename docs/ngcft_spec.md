@@ -907,7 +907,7 @@ the phone, it can jump.
   connection. Send only 2 or 3 files to one peer at once, and let the others wait in OFFERED.
 * `file_size` can be any u64. Set a limit in your app, and check the free space on your
   disk before you say yes.
-* The transfer key costs 128 bytes in each packet, about 9 percent of the data.
+* The transfer key costs 128 bytes in each packet, see section 11.
 * The bigger chunks need a toxcore with `MAX_GC_PACKET_CHUNK_SIZE` 1372. Other versions of
   toxcore can have 500.
 * Version 1 of ngcft used the ids `0x88`, `0x8A` to `0x8C` and `0xB0` to `0xB2`. It cannot
@@ -915,3 +915,41 @@ the phone, it can jump.
 * Do not use `0x88` to `0x91`, `0xA0` or `0xA6` for new packets. They belong to
   [tox_ngc_ft1](https://github.com/Green-Sky/tox_ngc_ft1) and
   [solanaceae_ngc_ft1](https://github.com/Green-Sky/solanaceae_ngc_ft1).
+
+## 11. Overhead
+
+How much data goes over the network to send a file of **100 KB** (100000 bytes, 82 chunks)?
+This counts everything in both directions, also the Tox encryption and IP/UDP. 1 KB = 1000
+bytes.
+
+| lost packets | chunks sent | sender sends | receiver sends | total | overhead |
+|---|---|---|---|---|---|
+| 0% | 82 | 121 KB | 21 KB | **142 KB** | **+42%** |
+| 1% | 83 | 122 KB | 21 KB | **143 KB** | +43% |
+| 5% | 86 | 127 KB | 21 KB | **148 KB** | +48% |
+| 20% | 105 | 155 KB | 22 KB | **176 KB** | +77% |
+
+The 42 KB without any loss are:
+
+| part | size |
+|---|---|
+| DATA_ACK packets, one for each chunk | 20.5 KB |
+| ngcft header and `position` in the DATA packets | 11.2 KB |
+| Tox encryption and IP/UDP of the DATA packets | 8.6 KB |
+| INIT, INIT_ACK, END, END_ACK | 1.7 KB |
+
+The transfer key alone is about 21 KB of this (128 bytes in each of the 168 packets).
+
+The size of one packet on the network:
+
+```text
+   ngcft packet                  for example 1361 (DATA) or 141 (DATA_ACK)
+ + 0 to 7                        Tox fills up: (1372 - ngcft packet) % 8
+ + 74                            Tox encryption and header (82 if lossless)
+ + 28                            IPv4 and UDP (48 with IPv6)
+ = 1466 (full DATA), 250 (DATA_ACK)
+```
+
+The values for 0% are calculated. The values with lost packets come from a simulation of this
+protocol, with the same loss in both directions. They do not depend much on the ping time.
+Over a TCP relay the numbers are different.
