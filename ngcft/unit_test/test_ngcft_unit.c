@@ -674,6 +674,66 @@ static bool test_init_packet_layout(void)
     return true;
 }
 
+/* Send an INIT with these raw filename field bytes to b. The rest of the
+ * 255 byte field is null bytes. Check which name the app gets. */
+static bool field_gives_name(const char *field, size_t field_size, const char *expected)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    uint8_t init[301] = { 0xB2, 1, 0, 0, 0, 0xE8, 3, 0, 0, 0, 0, 0, 0, 5 };
+    memcpy(init + 46, field, field_size);
+    ngcft_feed(b.tox, 0, 1, init, sizeof(init), b.ft);
+
+    T_ASSERT_INT_EQ(b.recv_init_count, 1, "offer arrived");
+    T_ASSERT_INT_EQ(b.filename_size, strlen(expected), "filename size");
+    T_ASSERT_MEM_EQ(b.filename_seen, expected, strlen(expected) + 1, "filename");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_filename_null_bytes(void)
+{
+    char full[256];
+    memset(full, 'x', 255);
+    full[255] = 0;
+
+    T_ASSERT_TRUE(field_gives_name("", 0, ""), "only null bytes: no name");
+    T_ASSERT_TRUE(field_gives_name("a", 1, "a"), "one byte name");
+    T_ASSERT_TRUE(field_gives_name("a\0b", 3, "a"), "name ends at the first null byte");
+    T_ASSERT_TRUE(field_gives_name("\0b", 2, ""), "null byte first: no name");
+    T_ASSERT_TRUE(field_gives_name(full, 255, full), "full field has no null byte");
+    return true;
+}
+
+static bool test_filename_broken_utf8(void)
+{
+    /* valid characters with 2, 3 and 4 bytes stay as they are */
+    T_ASSERT_TRUE(field_gives_name("\xC3\xA9", 2, "\xC3\xA9"), "2 bytes");
+    T_ASSERT_TRUE(field_gives_name("\xE2\x82\xAC", 3, "\xE2\x82\xAC"), "3 bytes");
+    T_ASSERT_TRUE(field_gives_name("\xF0\x9F\x98\x80", 4, "\xF0\x9F\x98\x80"), "4 bytes");
+
+    /* every broken byte becomes one '_' */
+    T_ASSERT_TRUE(field_gives_name("a\xFF.b", 4, "a_.b"), "impossible byte");
+    T_ASSERT_TRUE(field_gives_name("\x80", 1, "_"), "continuation byte alone");
+    T_ASSERT_TRUE(field_gives_name("\xC3.b", 3, "_.b"), "second byte missing");
+    T_ASSERT_TRUE(field_gives_name("a\xE2\x82", 3, "a__"), "cut at the end of the name");
+    T_ASSERT_TRUE(field_gives_name("\xC0\xAF", 2, "__"), "'/' hidden in 2 bytes");
+    T_ASSERT_TRUE(field_gives_name("\xED\xA0\x80", 3, "___"), "surrogate");
+    T_ASSERT_TRUE(field_gives_name("\xF4\x90\x80\x80", 4, "____"), "above U+10FFFF");
+
+    /* a character that is cut by the end of the full field */
+    char full[256];
+    memset(full, 'x', 255);
+    full[254] = '\xC3';
+    full[255] = 0;
+    char expected[256];
+    memcpy(expected, full, sizeof(full));
+    expected[254] = '_';
+    T_ASSERT_TRUE(field_gives_name(full, 255, expected), "cut at byte 255");
+    return true;
+}
+
 int main(void)
 {
     TEST_SUITE("ngcft unit / core behaviour");
@@ -693,6 +753,8 @@ int main(void)
     RUN_TEST(test_reserved_ids);
     RUN_TEST(test_filename_sizes);
     RUN_TEST(test_init_packet_layout);
+    RUN_TEST(test_filename_null_bytes);
+    RUN_TEST(test_filename_broken_utf8);
     SUITE_END();
 
     return test_summary("ngcft unit");
