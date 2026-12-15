@@ -40,7 +40,8 @@ This page is all you need to write a compatible client. The reference code is
 | constant | value | meaning |
 |---|---|---|
 | `CHUNK_SIZE` | 496 | file bytes in one DATA packet |
-| `MAX_FILE_ID` | 64 | longest `file_id` in bytes |
+| `FILE_ID_SIZE` | 32 | every `file_id` has exactly this size |
+| `MAX_FILENAME` | 255 | longest filename in bytes |
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `MAX_FILE_SIZE` | 32505856 | 65536 chunks * 496 bytes (31 MiB) |
 
@@ -48,8 +49,8 @@ This page is all you need to write a compatible client. The reference code is
 
 | id | name | sent by | channel | total bytes |
 |---|---|---|---|---|
-| `0x88` | REQUEST | receiver | lossless | 5 to 69 |
-| `0x89` | INIT | sender | lossless | 14 to 78 |
+| `0x88` | REQUEST | receiver | lossless | 37 |
+| `0xB2` | INIT | sender | lossless | 46 to 301 |
 | `0x8A` | INIT_ACK | receiver | lossless | 2 |
 | `0x8B` | DATA | sender | **lossy** | 5 to 500 |
 | `0x8C` | DATA_ACK | receiver | **lossy** | 4, 6 or 8 |
@@ -61,40 +62,48 @@ The fields:
 | field | type | meaning |
 |---|---|---|
 | `kind` | u32 | type of file. Your app picks the numbers. |
-| `file_id` | 0 to 64 bytes | which file, for example a hash. It has no length field: it is **the rest of the packet**. |
+| `file_id` | 32 bytes | which file, for example a SHA-256 hash. Always 32 bytes. |
+| `filename` | 0 to 255 bytes | UTF-8 text without a path and without a zero byte at the end. It has no length field: it is **the rest of the packet**. Empty means "no name". |
 | `file_size` | u64 | size in bytes, 1 to `MAX_FILE_SIZE` |
 | `tf` | u8 | transfer id. The sender picks it in INIT. All later packets use it. |
 | `seq` | u16 | chunk number: 0, 1, 2, ... |
 | `reason` | u8 | why you stopped. Your app picks the numbers. |
 
-There is **no filename** in this protocol. Your app must send it in another way.
-
 ## 3. Packets byte by byte
 
 The examples are real packets: a file of 1000 bytes (byte number *i* has the
-value `i & 0xFF`), `kind` = 1, `file_id` = `DE AD BE EF`, `tf` = 5.
+value `i & 0xFF`), `kind` = 1, `tf` = 5,
+filename `cat.jpg`. The `file_id` is `DE AD BE EF` and then 28 zero bytes.
 
 ### `0x88` REQUEST: "please send me this file"
 
 ```text
  byte  0      1              5
       +------+--------------+---------------------+
-      |  88  | kind (u32)   | file_id (0..64)     |
+      |  88  | kind (u32)   | file_id (32 bytes)  |
       +------+--------------+---------------------+
- hex    88     01 00 00 00    DE AD BE EF
+ hex    88     01 00 00 00    DE AD BE EF 00 ... 00
 ```
 
 If you have the file, answer with INIT. If not, do nothing. The other side must
 use its own timeout, because there is no "not found" answer.
 
-### `0x89` INIT: "I offer you this file"
+### `0xB2` INIT: "I offer you this file"
 
 ```text
- byte  0      1              5                         13     14
-      +------+--------------+-------------------------+------+-----------------+
-      |  89  | kind (u32)   | file_size (u64)         |  tf  | file_id (0..64) |
-      +------+--------------+-------------------------+------+-----------------+
- hex    89     01 00 00 00    E8 03 00 00 00 00 00 00   05     DE AD BE EF
+ byte  0      1              5                         13
+      +------+--------------+-------------------------+------+
+      |  B2  | kind (u32)   | file_size (u64)         |  tf  |  ...
+      +------+--------------+-------------------------+------+
+ hex    B2     01 00 00 00    E8 03 00 00 00 00 00 00   05
+
+ byte  14                       46
+      +------------------------+----------------------------+
+ ...  | file_id (32 bytes)     | filename (0..255)          |
+      +------------------------+----------------------------+
+ hex    DE AD BE EF 00 ... 00    63 61 74 2E 6A 70 67          "cat.jpg"
+
+ filename size = packet length - 46
 ```
 
 ### `0x8A` INIT_ACK: "yes, send it" and `0xB1` INIT_DENY: "no"
@@ -296,7 +305,10 @@ one you **receive**. End only the first match.
 ### Never trust the other side
 
 * Check the length **before** you read a field. Too short: ignore the packet.
-* `file_id` longer than 64 bytes: ignore the packet.
+* REQUEST is not 37 bytes, or INIT is not 46 to 301 bytes: ignore the packet.
+* The other side picked the **filename**. Before you save a file with it, remove
+  `/`, `\`, `..` and control characters (bytes below 32, and 127). If nothing is
+  left, use a name of your own.
 * `file_size` is 0 or bigger than `MAX_FILE_SIZE`: send INIT_DENY.
 * Never write more than `file_size` bytes.
 * Tox reuses group numbers and peer ids. Remember the group's **chat id** and the
@@ -341,29 +353,27 @@ static uint64_t get_number(const uint8_t *p, int count)
 }
 ```
 
-Build an INIT packet. `out` needs room for 78 bytes. Returns the packet length,
-or 0 on bad input:
+Build an INIT packet. `out` needs room for 301 bytes, `file_id` must have 32 bytes.
+Returns the packet length, or 0 if the filename is too long:
 
 ```c
 static size_t build_init(uint8_t *out, uint32_t kind, uint64_t file_size, uint8_t tf,
-                         const uint8_t *file_id, size_t file_id_size)
+                         const uint8_t *file_id, const char *filename)
 {
-    if (file_id_size > 64)
+    size_t filename_size = strlen(filename);
+
+    if (filename_size > 255)
     {
         return 0;
     }
 
-    out[0] = 0x89;
+    out[0] = 0xB2;
     put_number(out + 1, kind, 4);
     put_number(out + 5, file_size, 8);
     out[13] = tf;
-
-    if (file_id_size > 0)
-    {
-        memcpy(out + 14, file_id, file_id_size);
-    }
-
-    return 14 + file_id_size;
+    memcpy(out + 14, file_id, 32);
+    memcpy(out + 46, filename, filename_size);
+    return 46 + filename_size;
 }
 ```
 
@@ -381,13 +391,13 @@ static void on_packet(const uint8_t *data, size_t length)
     {
         case 0x88:
         {
-            /* REQUEST: needs length 5 to 69 */
+            /* REQUEST: needs length 37 */
             break;
         }
 
-        case 0x89:
+        case 0xB2:
         {
-            /* INIT: needs length 14 to 78 */
+            /* INIT: needs length 46 to 301 */
             break;
         }
 
@@ -407,9 +417,12 @@ packets on purpose. The file must still arrive correctly.
 
 ## 7. Other clients
 
-Ids `0x88` to `0x8C` come from
-[tox_ngc_ft1](https://github.com/Green-Sky/tox_ngc_ft1). `0xB0` and `0xB1` exist
+Ids `0x88` and `0x8A` to `0x8C` come from
+[tox_ngc_ft1](https://github.com/Green-Sky/tox_ngc_ft1). `0xB0` to `0xB2` exist
 only in ngcft.
+
+`0x89` was the INIT of tox_ngc_ft1, without a filename. Do not send it and ignore
+it. Because of this, ngcft cannot exchange files with tox_ngc_ft1 clients.
 
 Do not use `0x8D` to `0x91`, `0xA0` or `0xA6` for new packets.
 [solanaceae_ngc_ft1](https://github.com/Green-Sky/solanaceae_ngc_ft1) uses them
