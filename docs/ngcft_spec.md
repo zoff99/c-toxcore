@@ -27,7 +27,7 @@ This page is all you need to write a compatible client.
      |<------------- INIT_ACK position 2448 ---------|  "go on at byte 2448"
      |-------------- DATA position 2448 ------------>|
      |                     ...                       |
-     |<------------- END reason 0 -------------------|  "I have all bytes"
+     |<------------- END(COMPLETE) ------------------|  "I have all bytes"
      |-------------- END_ACK ----------------------->|  "ok, I know"
 
    Either side can send END at any time to cancel.
@@ -102,7 +102,7 @@ ngcft cannot notice if the app breaks these rules, and the other side could get 
 | `CHUNK_SIZE` | 1224 | file bytes in one DATA packet |
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
-| `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END 2. |
+| `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END(NOT_WANTED). |
 | `TIME_LIMIT` | 5 minutes | no progress for this time: the transfer ends |
 | `KEEP_ENDED` | 6 minutes | how long you remember an ended transfer at most |
 
@@ -130,7 +130,8 @@ Why 1224:
 | `0xC7` | RESUME | both | lossless | 129 | nothing |
 
 **Every** transfer ends with END, also when it was successful. The other side always answers
-with END_ACK. "END 2" in this text means END with `reason` = 2.
+with END_ACK. `END(TIMEOUT)` in this text means: an END packet with `reason` =
+`END_REASON_TIMEOUT`. The names are in the enum `End_Reason` below.
 
 `kind` is the type of file, for example 0 = file, 1 = avatar. It is only a hint for the
 app. It never identifies a transfer.
@@ -208,17 +209,26 @@ How to read a DATA_ACK. `position` says: I have **everything before** it. Bit `i
 Every DATA_ACK tells the whole situation, so it does not matter if some get lost. Bit 0
 is always 0, because the chunk at `position` is the first one that is missing.
 
-| END `reason` | meaning |
-|---|---|
-| 0 | complete, I have all bytes. Only the receiver may say this. |
-| 1 | the user stopped it |
-| 2 | the user does not want it |
-| 3 | I do not have this file, or I can not read it any more |
-| 4 | this is not the same file as before (other size or filename) |
-| 5 | too old, no progress for 5 minutes |
-| 6 | I do not know this transfer (my client was restarted) |
-| 7 to 127 | reserved, treat like 1 |
-| 128 to 255 | for your app |
+The `reason` byte of END. Always use the names, never the numbers:
+
+```c
+/* The values go over the network. Never change them, only add new ones. */
+typedef enum End_Reason
+{
+    END_REASON_COMPLETE = 0,           /* I have all bytes. Only the receiver may say this. */
+    END_REASON_STOPPED = 1,            /* the user stopped it */
+    END_REASON_NOT_WANTED = 2,         /* the user does not want this file */
+    END_REASON_NO_FILE = 3,            /* I do not have this file, or can not read it any more */
+    END_REASON_FILE_CHANGED = 4,       /* not the same file as before (other size or filename) */
+    END_REASON_TIMEOUT = 5,            /* no progress for 5 minutes */
+    END_REASON_UNKNOWN_TRANSFER = 6,   /* I do not know it (my client was restarted) */
+
+    /* 7 to 127 are reserved: treat them like END_REASON_STOPPED */
+
+    END_REASON_APP_FIRST = 128,        /* 128 to 255 are free for your app */
+    END_REASON_APP_LAST = 255
+} End_Reason;
+```
 
 ### The filename field
 
@@ -266,7 +276,7 @@ Do these checks first, in this order. If one fails, **ignore the packet**:
        END, END_ACK, RESUME           from any of the two
  5. You know this transfer key. If not:
        REQUEST, INIT                  can start a new transfer
-       RESUME, INIT_ACK               answer with END 6
+       RESUME, INIT_ACK               answer with END(UNKNOWN_TRANSFER)
        END                            answer with END_ACK
        DATA, DATA_ACK, END_ACK        ignore
 ```
@@ -295,10 +305,10 @@ Other things to check:
                                          +------------------------------------+
                                                                      (send RESUME)
  In all states:
-   got END                         ---> end, the reason tells why (0 = complete)
-   the user stops it               ---> end with END 1
-   the file can not be read        ---> end with END 3
-   5 minutes without progress      ---> end with END 5
+   got END                         ---> end, the reason tells why
+   the user stops it               ---> end with END(STOPPED)
+   the file can not be read        ---> end with END(NO_FILE)
+   5 minutes without progress      ---> end with END(TIMEOUT)
 
  How to end a transfer: see section 7.
 ```
@@ -323,7 +333,7 @@ OFFERED ignore it.
 | ENDED | send END again, see section 7 |
 | SENDING or PAUSED | the receiver was restarted and wants the file again. Tell your app that the old transfer has ended, and go on like with an unknown one. |
 | unknown transfer key, you have the file and want to send it | start a new transfer: OFFERED, send INIT |
-| unknown transfer key, anything else | send END 3 |
+| unknown transfer key, anything else | send END(NO_FILE) |
 
 **DATA_ACK arrives** (only in SENDING). If `position` is smaller than `acked` or bigger
 than `next`, ignore it. Otherwise:
@@ -364,7 +374,7 @@ than `next`, ignore it. Otherwise:
 Progress means that `acked` got bigger. For the 5 minute limit it must get bigger than it
 **ever** was. Otherwise a bad peer could start from 0 again and again, forever.
 
-The transfer is complete only when you get **END 0**.
+The transfer is complete only when you get **END(COMPLETE)**.
 
 ## 6. The receiver
 
@@ -377,14 +387,13 @@ The transfer is complete only when you get **END 0**.
  +----------+                   |       +-----------+ send INIT_ACK +-----------+
       | app: no                 |                                         ^  |
       v                         +-----------------------------------------+  | all bytes
- end with END 2                                                              | are here
+ end with END(NOT_WANTED)                                                    | are here
                                                                              v
-                                                                     end with END 0
-                                                                       (complete)
+                                                                 end with END(COMPLETE)
  In all states:
    got END                     ---> end, the reason tells why
-   the user stops it           ---> end with END 1
-   5 minutes without progress  ---> end with END 5
+   the user stops it           ---> end with END(STOPPED)
+   5 minutes without progress  ---> end with END(TIMEOUT)
 
  How to end a transfer: see section 7.
 ```
@@ -412,7 +421,7 @@ sender was restarted, and you can not be sure that it is still the same content.
 middle, you could get one file made of two.
 
 If you know the transfer but `file_size` or `filename` is different from before, end it with
-END 4.
+END(FILE_CHANGED).
 
 **RESUME arrives:**
 
@@ -421,7 +430,7 @@ END 4.
 | RECEIVING | send INIT_ACK with your `position`. **This is the resume.** |
 | DECIDING or REQUESTED | ignore it |
 | ENDED | send END again |
-| unknown transfer key | your client was restarted: send END 6. **Do not ask the user.** |
+| unknown transfer key | your client was restarted: send END(UNKNOWN_TRANSFER). **Do not ask the user.** |
 
 **DATA arrives:**
 
@@ -441,14 +450,14 @@ END 4.
  send DATA_ACK with my position and the bits
 
  my position == file_size?
-     end with END 0
+     end with END(COMPLETE)
 ```
 
 You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`.
 
-* **Empty file** (`file_size` = 0): after "app: yes" end it with END 0 at once, no DATA comes.
+* **Empty file** (`file_size` = 0): after "app: yes" end it with END(COMPLETE) at once, no DATA comes.
 * **You already have this file?** If the app knows this `file_id`, it can say yes and end it
-  with END 0 at once. Nothing is sent twice.
+  with END(COMPLETE) at once. Nothing is sent twice.
 * There is no check of the content at the end. Tox encrypts and checks every packet, so the
   bytes are exactly what the sender has sent.
 
@@ -460,7 +469,7 @@ You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`
 ```
 
 The RESUME finds out if the sender still knows the transfer. If its client was restarted, it
-answers with END 6, and you do not wait for nothing. For "repeat" see section 7.
+answers with END(UNKNOWN_TRANSFER), and you do not wait for nothing. For "repeat" see section 7.
 
 ## 7. Going away and coming back
 
@@ -527,7 +536,7 @@ The keys must be the same as before:
 | another group, or another peer | different | no |
 
 After `tox_group_leave()` the peer is a stranger for Tox and for you. End all transfers
-of this group yourself when your app calls it, and send END 1 before. If the group or your
+of this group yourself when your app calls it, and send END(STOPPED) before. If the group or your
 own key from the transfer key does not exist any more, end the transfer: it can never
 come back.
 
@@ -539,7 +548,7 @@ other side finds out in one of these ways:
 ```text
  the restarted client comes back soon:
      the other side sends RESUME (after 30 s without progress at the latest)
-     the restarted client does not know it     -> END 6, the transfer ends
+     the restarted client does not know it     -> END(UNKNOWN_TRANSFER), the transfer ends
 
  the restarted client does not come back:
      5 minutes without progress                -> the transfer ends
@@ -574,16 +583,16 @@ same:
 * END for a transfer that you do not know: just answer with END_ACK. Your last END_ACK was
   lost.
 * Both sides end it at the same time? Nothing special: both get END, both answer END_ACK.
-* END 0 that comes from the sender is wrong. Treat it like END 1.
+* END(COMPLETE) that comes from the sender is wrong. Treat it like END(STOPPED).
 * If your **own** app sends or requests the same file again, this replaces ENDED.
-* The receiver has the complete file, but goes away before its END 0 arrives, and does not
+* The receiver has the complete file, but goes away before its END(COMPLETE) arrives, and does not
   come back in time: then the sender ends with "too old", although the file has arrived.
   This can not be avoided.
 
 ### The 5 minute limit
 
 ```text
- no progress for 5 minutes?   -> end with END 5
+ no progress for 5 minutes?   -> end with END(TIMEOUT)
 ```
 
 It is the same on both sides, and it counts in **every** state, also when the peer is away.
@@ -702,6 +711,34 @@ static bool length_is_ok(uint8_t packet_id, size_t length)
             return false;           /* not our packet */
         }
     }
+}
+```
+
+Send and read the `reason` byte of END. It comes directly after the header, at byte 129:
+
+```c
+/* Returns the packet length. "out" needs room for 130 bytes. */
+static size_t build_end(uint8_t *out, const Transfer_Key *key, End_Reason reason)
+{
+    write_header(out, 0xC6, key);
+    out[129] = (uint8_t)reason;
+    return 130;
+}
+
+/* "from_sender" is true if the END came from the peer that has the file. */
+static End_Reason read_end_reason(uint8_t reason_byte, bool from_sender)
+{
+    if (reason_byte > END_REASON_UNKNOWN_TRANSFER && reason_byte < END_REASON_APP_FIRST)
+    {
+        return END_REASON_STOPPED;   /* reserved, maybe from a newer version */
+    }
+
+    if (reason_byte == END_REASON_COMPLETE && from_sender)
+    {
+        return END_REASON_STOPPED;   /* only the receiver can know that it is complete */
+    }
+
+    return (End_Reason)reason_byte;
 }
 ```
 
@@ -890,7 +927,7 @@ the phone, it can jump.
 | the sender restarts and sends other content with the same `file_id` | it must use INIT, and INIT starts at byte 0 |
 | the peer sends more than `file_size` | such a DATA packet is ignored |
 | a transfer never ends | 5 minutes without progress end it |
-| a client restarts and forgets everything | RESUME gets the answer END 6, or the 5 minutes are over |
+| a client restarts and forgets everything | RESUME gets the answer END(UNKNOWN_TRANSFER), or the 5 minutes are over |
 | a stopped or finished transfer starts again | ENDED is kept until END_ACK comes, or until the other side has given up |
 | a phone sleeps, and nobody notices it | everything is repeated until there is an answer |
 
