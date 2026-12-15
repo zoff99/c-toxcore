@@ -131,8 +131,7 @@ typedef struct ngcft_send_transfer
     uint32_t generation;      /* guards against transfer_id reuse */
     uint32_t file_kind;
     uint8_t file_id[NGCFT_FILE_ID_SIZE];
-    uint8_t filename[NGCFT_MAX_FILENAME];
-    size_t filename_size;
+    uint8_t filename[NGCFT_MAX_FILENAME];   /* filled up with null bytes */
     uint64_t file_size;
     uint64_t pulled_bytes;    /* bytes already requested from the app */
     ngcft_send_state state;
@@ -452,6 +451,20 @@ static bool ngcft_send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
     return ok;
 }
 
+/* Length of a filename: it ends at the first null byte, or at the end of
+ * the field if there is no null byte. */
+static size_t ngcft_filename_length(const uint8_t *filename, size_t max_length)
+{
+    size_t length = 0;
+
+    while (length < max_length && filename[length] != 0)
+    {
+        length++;
+    }
+
+    return length;
+}
+
 static void ngcft_send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
                              uint32_t kind, const uint8_t *id)
 {
@@ -478,8 +491,8 @@ static void ngcft_send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
     buf[len++] = t->transfer_id;
     memcpy(buf + len, t->file_id, NGCFT_FILE_ID_SIZE);
     len += NGCFT_FILE_ID_SIZE;
-    memcpy(buf + len, t->filename, t->filename_size);
-    len += t->filename_size;
+    memcpy(buf + len, t->filename, NGCFT_MAX_FILENAME);
+    len += NGCFT_MAX_FILENAME;
     ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
@@ -848,24 +861,18 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     uint8_t tf = data[pos];
     pos += 1;
 
-    if (len - pos < NGCFT_FILE_ID_SIZE)
+    if (len - pos != NGCFT_FILE_ID_SIZE + NGCFT_MAX_FILENAME)
     {
-        NGCFT_LOG("init: file_id is too short, dropped\n");
+        NGCFT_LOG("init: wrong packet length, dropped\n");
         return;
     }
 
     const uint8_t *file_id = data + pos;
     pos += NGCFT_FILE_ID_SIZE;
 
-    /* the filename is the rest of the packet, it can be empty */
+    /* 0 if the field has only null bytes: the peer sent no name */
     const uint8_t *filename = data + pos;
-    size_t filename_size = len - pos;
-
-    if (filename_size > NGCFT_MAX_FILENAME)
-    {
-        NGCFT_LOG("init: filename too long, dropped\n");
-        return;
-    }
+    size_t filename_size = ngcft_filename_length(filename, NGCFT_MAX_FILENAME);
 
     if (size == 0 || size > NGCFT_MAX_FILE_SIZE)
     {
@@ -2112,11 +2119,13 @@ bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                 t->generation = ft->next_generation++;
                 t->file_kind = file_kind;
                 memcpy(t->file_id, file_id, NGCFT_FILE_ID_SIZE);
-                t->filename_size = filename_size;
 
-                if (filename_size > 0)
+                /* calloc() already filled the rest of the field with null bytes */
+                size_t name_length = ngcft_filename_length(filename, filename_size);
+
+                if (name_length > 0)
                 {
-                    memcpy(t->filename, filename, filename_size);
+                    memcpy(t->filename, filename, name_length);
                 }
 
                 t->file_size = file_size;

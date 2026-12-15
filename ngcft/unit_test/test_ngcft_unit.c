@@ -638,7 +638,8 @@ static bool test_filename_sizes(void)
 }
 
 /* Pin the byte layout of INIT and check packets that are too short or
- * too long. Field sizes: packet id 1, kind 4, size 8, tf 1, file id 32. */
+ * too long. Field sizes: packet id 1, kind 4, size 8, tf 1, file id 32,
+ * filename 255. Together 301 bytes. */
 static bool test_init_packet_layout(void)
 {
     U a, b;
@@ -648,15 +649,15 @@ static bool test_init_packet_layout(void)
     init[45] = 0xEF;   /* last byte of the file id */
     memcpy(init + 46, "cat.jpg", 7);
 
-    for (size_t length = 1; length < 46; length++)
+    for (size_t length = 1; length < 301; length++)
     {
         ngcft_feed(b.tox, 0, 1, init, length, b.ft);
     }
 
-    ngcft_feed(b.tox, 0, 1, init, 46 + 256, b.ft);
+    ngcft_feed(b.tox, 0, 1, init, 302, b.ft);
     T_ASSERT_INT_EQ(b.recv_init_count, 0, "too short and too long INITs dropped");
 
-    ngcft_feed(b.tox, 0, 1, init, 46 + 7, b.ft);
+    ngcft_feed(b.tox, 0, 1, init, 301, b.ft);
     T_ASSERT_INT_EQ(b.recv_init_count, 1, "correct INIT accepted");
     T_ASSERT_INT_EQ(b.last_tf, 5, "transfer id");
     T_ASSERT_INT_EQ(b.file_id_seen[0], 0xDE, "first file id byte");
@@ -666,7 +667,7 @@ static bool test_init_packet_layout(void)
 
     init[0] = 0x89;    /* the old INIT id of tox_ngc_ft1 */
     init[13] = 6;      /* a new transfer id */
-    ngcft_feed(b.tox, 0, 1, init, 46 + 7, b.ft);
+    ngcft_feed(b.tox, 0, 1, init, 301, b.ft);
     T_ASSERT_INT_EQ(b.recv_init_count, 1, "old INIT id ignored");
 
     teardown(&a, &b);

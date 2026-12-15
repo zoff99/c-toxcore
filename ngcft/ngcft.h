@@ -83,7 +83,10 @@ extern "C" {
  * ngcft_request() and ngcft_start() return false for any other size. */
 #define NGCFT_FILE_ID_SIZE 32
 
-/* Maximum size of a filename in bytes (like TOX_MAX_FILENAME_LENGTH). */
+/* Size of the filename field in the INIT packet, and so also the longest
+ * filename in bytes (like TOX_MAX_FILENAME_LENGTH). The field always has
+ * this size. Shorter names are filled up with null bytes. A name with
+ * exactly 255 bytes fills the whole field and has NO null byte. */
 #define NGCFT_MAX_FILENAME 255
 
 /* Maximum chunks in flight per transfer (send window cap). */
@@ -134,8 +137,10 @@ typedef void ngcft_recv_request_cb(
 /* A peer offers you a file. Return true to accept, false to deny.
  * The library sends INIT_ACK or INIT_DENY for you afterwards.
  *
- * filename is never NULL and always ends with a zero byte, which is not
- * counted in filename_size. filename_size is 0 if there is no name.
+ * filename is never NULL. The library always adds a null byte after the
+ * name (also after a 255 byte name), so you can use it as a C string.
+ * filename_size does not count that null byte.
+ * filename_size is 0 if the peer sent no name (only null bytes).
  * SECURITY: the peer picked this name. Before you use it as a path,
  * remove '/', '\', ".." and control characters. */
 typedef bool ngcft_recv_init_cb(
@@ -187,6 +192,7 @@ bool ngcft_request(
  * receives the new id (may be NULL if you don't care). The peer gets
  * recv_init_cb; data starts flowing once they accept.
  * filename is UTF-8 without any path, at most NGCFT_MAX_FILENAME bytes.
+ * If it contains a null byte, the name ends there.
  * Use NULL and 0 to send no filename. */
 bool ngcft_start(
     NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
