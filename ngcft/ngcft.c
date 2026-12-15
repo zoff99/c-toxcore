@@ -46,6 +46,78 @@
 /* 1. Constants and structs                                             */
 /* ================================================================== */
 
+/* The packet ids. */
+#define NGCFT_PACKET_REQUEST   0xC0
+#define NGCFT_PACKET_INIT      0xC1
+#define NGCFT_PACKET_INIT_ACK  0xC2
+#define NGCFT_PACKET_DATA      0xC3
+#define NGCFT_PACKET_DATA_ACK  0xC4
+#define NGCFT_PACKET_END_ACK   0xC5
+#define NGCFT_PACKET_END       0xC6
+#define NGCFT_PACKET_RESUME    0xC7
+
+/* The versions of the protocol that this file speaks. */
+#define NGCFT_VERSION      2   /* the newest */
+#define NGCFT_VERSION_MIN  2   /* the oldest */
+
+/* Sizes in bytes. */
+#define NGCFT_ID_SIZE           32    /* each of the 4 IDs */
+#define NGCFT_FINGERPRINT_SIZE  16
+#define NGCFT_HEADER_SIZE       129   /* packet id + 4 IDs */
+#define NGCFT_FILENAME_SIZE     255   /* the filename field in INIT */
+#define NGCFT_REQUEST_SIZE      (NGCFT_HEADER_SIZE + 1)
+#define NGCFT_INIT_SIZE         (NGCFT_HEADER_SIZE + 1 + 4 + 8 + NGCFT_FILENAME_SIZE)
+#define NGCFT_INIT_ACK_SIZE     (NGCFT_HEADER_SIZE + 1 + 8)
+#define NGCFT_END_SIZE          (NGCFT_HEADER_SIZE + 1)
+#define NGCFT_DATA_HEADER_SIZE  (1 + NGCFT_FINGERPRINT_SIZE + 8)
+#define NGCFT_DATA_ACK_SIZE     (NGCFT_DATA_HEADER_SIZE + 4)
+#define NGCFT_MAX_PACKET_SIZE   1372  /* the biggest lossy packet of Tox */
+
+/* Limits. */
+#define NGCFT_MAX_TRANSFERS  64     /* with one peer */
+#define NGCFT_MAX_WINDOW     32     /* chunks on the way at once */
+
+/* Times in milliseconds. */
+#define NGCFT_FIRST_REPEAT     (5 * 1000)        /* repeat a packet after 5, 10, 20, 30, 30 s */
+#define NGCFT_MAX_REPEAT       (30 * 1000)
+#define NGCFT_SLEEP_TIME       (5 * 1000)        /* no ngcft_iterate() for this time: we slept */
+
+/* The 4 IDs of a transfer. The app never sees this struct. */
+typedef struct NGCFT_Key
+{
+    uint8_t group_id[NGCFT_ID_SIZE];
+    uint8_t sender_key[NGCFT_ID_SIZE];     /* has the file */
+    uint8_t receiver_key[NGCFT_ID_SIZE];   /* gets the file */
+    uint8_t file_id[NGCFT_ID_SIZE];        /* made by the app */
+} NGCFT_Key;
+
+typedef enum NGCFT_State
+{
+    /* We are the sender. */
+    NGCFT_STATE_OFFERED,      /* sends INIT, waits for INIT_ACK */
+} NGCFT_State;
+
+typedef struct NGCFT_Transfer
+{
+    struct NGCFT_Transfer *next;
+    uint64_t number;                 /* 1, 2, 3, ... only to find it again in this file */
+
+    NGCFT_Key key;
+    uint8_t fingerprint[NGCFT_FINGERPRINT_SIZE];
+    bool i_am_sender;
+    NGCFT_State state;
+
+    /* What we know about the file. */
+    uint32_t kind;
+    uint64_t file_size;
+    uint8_t filename[NGCFT_FILENAME_SIZE + 1];   /* + 1: always a null byte at the end */
+    size_t filename_length;
+
+    uint64_t repeat_time;            /* send INIT, REQUEST, RESUME or END again at this time */
+    uint64_t repeat_gap;
+    bool peer_was_there;
+} NGCFT_Transfer;
+
 struct NGCFT
 {
     struct NGCFT *next;              /* protected by ngcft_all_lock */
@@ -56,6 +128,10 @@ struct NGCFT
     /* For ngcft_iterate(). */
     bool is_iterating;
     pthread_t iterate_thread;
+    uint64_t last_iterate_time;
+
+    NGCFT_Transfer *transfers;       /* the oldest first */
+    uint64_t last_number;
 
     ngcft_on_offer_cb *on_offer;
     void *on_offer_data;
@@ -136,6 +212,539 @@ static bool ngcft_is_in_callback(const NGCFT *ft)
 }
 
 /* ================================================================== */
+/* 3. Small helpers, they need no lock                                  */
+/* ================================================================== */
+
+#if defined(NGCFT_TEST_CLOCK)
+uint64_t ngcft_test_clock_ms(void);   /* the unit tests make their own time */
+#endif
+
+/* Milliseconds from a clock that never jumps. It must also count while the
+ * phone sleeps, so CLOCK_MONOTONIC is wrong on Linux and Android. */
+static uint64_t ngcft_clock_ms(void)
+{
+#if defined(NGCFT_TEST_CLOCK)
+    return ngcft_test_clock_ms();
+#elif defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#elif defined(__APPLE__)
+    mach_timebase_info_data_t info;
+    mach_timebase_info(&info);
+    return mach_continuous_time() / 1000000 * info.numer / info.denom;
+#else
+    struct timespec now;
+#if defined(CLOCK_BOOTTIME)
+
+    if (clock_gettime(CLOCK_BOOTTIME, &now) == 0)
+    {
+        return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+    }
+
+#endif
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (uint64_t)now.tv_sec * 1000 + (uint64_t)now.tv_nsec / 1000000;
+#endif
+}
+
+/* Write the lowest count bytes of number, the lowest byte first. */
+static void ngcft_put_number(uint8_t *out, uint64_t number, int count)
+{
+    for (int i = 0; i < count; i++)
+    {
+        out[i] = (uint8_t)(number >> (8 * i));
+    }
+}
+
+static bool ngcft_same_id(const uint8_t *a, const uint8_t *b)
+{
+    return memcmp(a, b, NGCFT_ID_SIZE) == 0;
+}
+
+static bool ngcft_same_key(const NGCFT_Key *a, const NGCFT_Key *b)
+{
+    return ngcft_same_id(a->group_id, b->group_id)
+           && ngcft_same_id(a->sender_key, b->sender_key)
+           && ngcft_same_id(a->receiver_key, b->receiver_key)
+           && ngcft_same_id(a->file_id, b->file_id);
+}
+
+static NGCFT_Key ngcft_make_key(const uint8_t *group_id, const uint8_t *sender_key,
+                                const uint8_t *receiver_key, const uint8_t *file_id)
+{
+    NGCFT_Key key;
+    memcpy(key.group_id, group_id, NGCFT_ID_SIZE);
+    memcpy(key.sender_key, sender_key, NGCFT_ID_SIZE);
+    memcpy(key.receiver_key, receiver_key, NGCFT_ID_SIZE);
+    memcpy(key.file_id, file_id, NGCFT_ID_SIZE);
+    return key;
+}
+
+/* The 129 byte header: the packet id and the 4 IDs. */
+static void ngcft_write_header(uint8_t *out, uint8_t packet_id, const NGCFT_Key *key)
+{
+    out[0] = packet_id;
+    memcpy(out + 1, key->group_id, NGCFT_ID_SIZE);
+    memcpy(out + 33, key->sender_key, NGCFT_ID_SIZE);
+    memcpy(out + 65, key->receiver_key, NGCFT_ID_SIZE);
+    memcpy(out + 97, key->file_id, NGCFT_ID_SIZE);
+}
+
+/* The first 16 bytes of the SHA-256 of the 4 IDs. DATA and DATA_ACK contain
+ * this instead of the 4 IDs, because it is much shorter. */
+static void ngcft_make_fingerprint(const NGCFT_Key *key, uint8_t *fingerprint)
+{
+    uint8_t header[NGCFT_HEADER_SIZE];
+    ngcft_write_header(header, 0, key);
+
+    uint8_t hash[TOX_HASH_LENGTH];
+    tox_hash(hash, header + 1, NGCFT_HEADER_SIZE - 1);   /* + 1: without the packet id */
+    memcpy(fingerprint, hash, NGCFT_FINGERPRINT_SIZE);
+}
+
+/* Size of the UTF-8 character at text (1 to 4 bytes), or 0 if it is broken. */
+static size_t ngcft_utf8_char_size(const uint8_t *text, size_t bytes_left)
+{
+    uint8_t first = text[0];
+    size_t size;
+    uint32_t code;       /* the unicode number of the character */
+    uint32_t min_code;   /* smaller numbers must use fewer bytes */
+
+    if (first < 0x80)
+    {
+        return 1;        /* plain ASCII */
+    }
+    else if ((first & 0xE0) == 0xC0)
+    {
+        size = 2;
+        code = first & 0x1F;
+        min_code = 0x80;
+    }
+    else if ((first & 0xF0) == 0xE0)
+    {
+        size = 3;
+        code = first & 0x0F;
+        min_code = 0x800;
+    }
+    else if ((first & 0xF8) == 0xF0)
+    {
+        size = 4;
+        code = first & 0x07;
+        min_code = 0x10000;
+    }
+    else
+    {
+        return 0;        /* no character can start with this byte */
+    }
+
+    if (size > bytes_left)
+    {
+        return 0;        /* the text ends in the middle of the character */
+    }
+
+    for (size_t i = 1; i < size; i++)
+    {
+        if ((text[i] & 0xC0) != 0x80)
+        {
+            return 0;    /* this byte does not belong to the character */
+        }
+
+        code = (code << 6) | (text[i] & 0x3F);
+    }
+
+    bool is_surrogate = code >= 0xD800 && code <= 0xDFFF;
+
+    if (code < min_code || code > 0x10FFFF || is_surrogate)
+    {
+        return 0;        /* not allowed in UTF-8 */
+    }
+
+    return size;
+}
+
+/* Copy a filename that is at most 255 bytes long. It ends at the first null
+ * byte. Broken UTF-8 bytes become '_'. out needs NGCFT_FILENAME_SIZE + 1
+ * bytes and is filled up with null bytes. Returns the length of the name. */
+static size_t ngcft_copy_filename(uint8_t *out, const uint8_t *filename, size_t max_length)
+{
+    memset(out, 0, NGCFT_FILENAME_SIZE + 1);
+    size_t length = 0;
+
+    while (length < max_length && filename[length] != 0)
+    {
+        out[length] = filename[length];
+        length++;
+    }
+
+    size_t i = 0;
+
+    while (i < length)
+    {
+        size_t char_size = ngcft_utf8_char_size(out + i, length - i);
+
+        if (char_size == 0)
+        {
+            out[i] = '_';
+            char_size = 1;
+        }
+
+        i += char_size;
+    }
+
+    return length;
+}
+
+/* ================================================================== */
+/* 4. The list of transfers. Call all these functions with the lock.    */
+/* ================================================================== */
+
+static const uint8_t *ngcft_other_key(const NGCFT_Key *key, bool i_am_sender)
+{
+    if (i_am_sender)
+    {
+        return key->receiver_key;
+    }
+
+    return key->sender_key;
+}
+
+/* Returns NULL if it was removed. */
+static NGCFT_Transfer *ngcft_find_number(NGCFT *ft, uint64_t number)
+{
+    for (NGCFT_Transfer *t = ft->transfers; t != NULL; t = t->next)
+    {
+        if (t->number == number)
+        {
+            return t;
+        }
+    }
+
+    return NULL;
+}
+
+/* Returns NULL if there is no such transfer. A transfer that is over does not
+ * count: only the app does not know it yet. */
+static NGCFT_Transfer *ngcft_find_key(NGCFT *ft, const NGCFT_Key *key)
+{
+    for (NGCFT_Transfer *t = ft->transfers; t != NULL; t = t->next)
+    {
+        if (ngcft_same_key(&t->key, key))
+        {
+            return t;
+        }
+    }
+
+    return NULL;
+}
+
+/* How many transfers do we have with this peer, in both directions? */
+static uint32_t ngcft_count_transfers(const NGCFT *ft, const NGCFT_Key *key, bool i_am_sender)
+{
+    const uint8_t *peer_key = ngcft_other_key(key, i_am_sender);
+    uint32_t count = 0;
+
+    for (const NGCFT_Transfer *t = ft->transfers; t != NULL; t = t->next)
+    {
+        if (ngcft_same_id(t->key.group_id, key->group_id)
+            && ngcft_same_id(ngcft_other_key(&t->key, t->i_am_sender), peer_key))
+        {
+            count++;
+        }
+    }
+
+    return count;
+}
+
+/* Send a repeated packet now, then after 5, 10, 20, 30, 30, ... seconds. */
+static void ngcft_start_repeat(NGCFT_Transfer *t, uint64_t now)
+{
+    t->repeat_gap = NGCFT_FIRST_REPEAT;
+    t->repeat_time = now;
+}
+
+/* Is it time to send the repeated packet? Then also set the next time. */
+static bool ngcft_repeat_is_due(NGCFT_Transfer *t, uint64_t now)
+{
+    if (now < t->repeat_time)
+    {
+        return false;
+    }
+
+    t->repeat_time = now + t->repeat_gap;
+    t->repeat_gap = t->repeat_gap * 2;
+
+    if (t->repeat_gap > NGCFT_MAX_REPEAT)
+    {
+        t->repeat_gap = NGCFT_MAX_REPEAT;
+    }
+
+    return true;
+}
+
+/* Add a transfer at the end of the list. Returns NULL if there is no memory. */
+static NGCFT_Transfer *ngcft_add_transfer(NGCFT *ft, const NGCFT_Key *key, bool i_am_sender,
+                                          NGCFT_State state, uint64_t now)
+{
+    NGCFT_Transfer *t = (NGCFT_Transfer *)calloc(1, sizeof(NGCFT_Transfer));
+
+    if (t == NULL)
+    {
+        return NULL;
+    }
+
+    ft->last_number++;
+    t->number = ft->last_number;
+    t->key = *key;
+    ngcft_make_fingerprint(key, t->fingerprint);
+    t->i_am_sender = i_am_sender;
+    t->state = state;
+    ngcft_start_repeat(t, now);
+
+    NGCFT_Transfer **place = &ft->transfers;
+
+    while (*place != NULL)
+    {
+        place = &(*place)->next;
+    }
+
+    *place = t;
+    return t;
+}
+
+static void ngcft_remove_transfer(NGCFT *ft, NGCFT_Transfer *t)
+{
+    NGCFT_Transfer **place = &ft->transfers;
+
+    while (*place != t)
+    {
+        place = &(*place)->next;
+    }
+
+    *place = t->next;
+    free(t);
+}
+
+/* ================================================================== */
+/* 5. Asking Tox and sending. Call all these functions WITHOUT the lock. */
+/* ================================================================== */
+
+typedef enum NGCFT_Presence
+{
+    NGCFT_PRESENCE_THERE,          /* we can send now */
+    NGCFT_PRESENCE_AWAY,           /* maybe the peer comes back */
+    NGCFT_PRESENCE_NOT_IN_GROUP,   /* we are not in this group with this key: never again */
+    NGCFT_PRESENCE_OBSERVER        /* we or the peer can not send packets */
+} NGCFT_Presence;
+
+/* Find the group number and the peer id for a transfer. They are only valid
+ * right now. If the result is THERE, they were written. */
+static NGCFT_Presence ngcft_find_peer(const Tox *tox, const NGCFT_Key *key, bool i_am_sender,
+                                      uint32_t *group_number, uint32_t *peer_id)
+{
+    const uint8_t *own_key = ngcft_other_key(key, !i_am_sender);
+    const uint8_t *peer_key = ngcft_other_key(key, i_am_sender);
+
+    Tox_Err_Group_State_Queries group_error;
+    *group_number = tox_group_by_chat_id(tox, key->group_id, &group_error);
+
+    if (group_error != TOX_ERR_GROUP_STATE_QUERIES_OK)
+    {
+        return NGCFT_PRESENCE_NOT_IN_GROUP;
+    }
+
+    uint8_t real_own_key[TOX_GROUP_PEER_PUBLIC_KEY_SIZE];
+    Tox_Err_Group_Self_Query self_error;
+
+    if (!tox_group_self_get_public_key(tox, *group_number, real_own_key, &self_error)
+        || !ngcft_same_id(real_own_key, own_key))
+    {
+        return NGCFT_PRESENCE_NOT_IN_GROUP;
+    }
+
+    Tox_Err_Group_Peer_Query peer_error;
+    *peer_id = tox_group_peer_by_public_key(tox, *group_number, peer_key, &peer_error);
+
+    if (peer_error != TOX_ERR_GROUP_PEER_QUERY_OK)
+    {
+        return NGCFT_PRESENCE_AWAY;
+    }
+
+    Tox_Connection connection =
+        tox_group_peer_get_connection_status(tox, *group_number, *peer_id, &peer_error);
+
+    if (peer_error != TOX_ERR_GROUP_PEER_QUERY_OK || connection == TOX_CONNECTION_NONE)
+    {
+        return NGCFT_PRESENCE_AWAY;
+    }
+
+    Tox_Group_Role own_role = tox_group_self_get_role(tox, *group_number, &self_error);
+
+    if (self_error == TOX_ERR_GROUP_SELF_QUERY_OK && own_role == TOX_GROUP_ROLE_OBSERVER)
+    {
+        return NGCFT_PRESENCE_OBSERVER;
+    }
+
+    Tox_Group_Role peer_role = tox_group_peer_get_role(tox, *group_number, *peer_id, &peer_error);
+
+    if (peer_error == TOX_ERR_GROUP_PEER_QUERY_OK && peer_role == TOX_GROUP_ROLE_OBSERVER)
+    {
+        return NGCFT_PRESENCE_OBSERVER;
+    }
+
+    return NGCFT_PRESENCE_THERE;
+}
+
+/* Send a packet to the other peer of this key. The numbers of Tox are looked
+ * up right before, so a packet can never go to somebody else. */
+static bool ngcft_send(const Tox *tox, const NGCFT_Key *key, bool i_am_sender, bool lossless,
+                       const uint8_t *data, size_t length)
+{
+    uint32_t group_number;
+    uint32_t peer_id;
+
+    if (ngcft_find_peer(tox, key, i_am_sender, &group_number, &peer_id) != NGCFT_PRESENCE_THERE)
+    {
+        return false;
+    }
+
+    Tox_Err_Group_Send_Custom_Private_Packet error;
+    return tox_group_send_custom_private_packet(tox, group_number, peer_id, lossless,
+                                                data, length, &error);
+}
+
+static bool ngcft_send_init(const Tox *tox, const NGCFT_Transfer *t)
+{
+    uint8_t packet[NGCFT_INIT_SIZE];
+    ngcft_write_header(packet, NGCFT_PACKET_INIT, &t->key);
+    packet[129] = NGCFT_VERSION;
+    ngcft_put_number(packet + 130, t->kind, 4);
+    ngcft_put_number(packet + 134, t->file_size, 8);
+    memcpy(packet + 142, t->filename, NGCFT_FILENAME_SIZE);
+    return ngcft_send(tox, &t->key, t->i_am_sender, true, packet, sizeof(packet));
+}
+
+/* ================================================================== */
+/* 7. Parts of ngcft_iterate(). Call all these functions WITHOUT the    */
+/*    lock. They take the lock themselves when they need it.            */
+/* ================================================================== */
+
+/* Take the lock and find the transfer. Returns NULL if it was removed, then
+ * the lock is NOT taken. */
+static NGCFT_Transfer *ngcft_lock_transfer(NGCFT *ft, uint64_t number)
+{
+    pthread_mutex_lock(&ft->lock);
+    NGCFT_Transfer *t = ngcft_find_number(ft, number);
+
+    if (t == NULL)
+    {
+        pthread_mutex_unlock(&ft->lock);
+    }
+
+    return t;
+}
+
+/* Look at the time and at the peer, and change the state if needed. Returns
+ * true if we can send something to the peer. */
+static bool ngcft_check_transfer(NGCFT *ft, uint64_t number, NGCFT_Presence presence,
+                                 bool we_slept, uint64_t now)
+{
+    NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return false;
+    }
+
+    bool is_there = presence == NGCFT_PRESENCE_THERE;
+
+    if (is_there && (!t->peer_was_there || we_slept))
+    {
+        ngcft_start_repeat(t, now);
+    }
+
+    t->peer_was_there = is_there;
+    pthread_mutex_unlock(&ft->lock);
+    return is_there;
+}
+
+/* Send the packets that only depend on the state: everything except DATA. */
+static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_t now)
+{
+    NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    bool is_due = false;
+
+    is_due = ngcft_repeat_is_due(t, now);
+
+    NGCFT_Transfer copy = *t;   /* so we can send without the lock */
+    pthread_mutex_unlock(&ft->lock);
+
+    bool repeat_failed = false;
+
+    if (is_due)
+    {
+        bool is_sent;
+
+        switch (copy.state)
+        {
+            case NGCFT_STATE_OFFERED:
+            {
+                is_sent = ngcft_send_init(tox, &copy);
+                break;
+            }
+
+            default:
+            {
+                is_sent = true;
+                break;
+            }
+        }
+
+        repeat_failed = !is_sent;
+    }
+
+    if (!repeat_failed)
+    {
+        return;
+    }
+
+    /* Tox could not send it. Try it again in the next round. */
+    t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    if (repeat_failed)
+    {
+        t->repeat_time = now;
+    }
+
+    pthread_mutex_unlock(&ft->lock);
+}
+
+/* Do everything for one transfer. */
+static void ngcft_iterate_transfer(NGCFT *ft, Tox *tox, uint64_t number, const NGCFT_Key *key,
+                                   bool i_am_sender, bool we_slept)
+{
+    uint32_t group_number;
+    uint32_t peer_id;
+    NGCFT_Presence presence =
+        ngcft_find_peer(tox, key, i_am_sender, &group_number, &peer_id);
+    bool can_send = ngcft_check_transfer(ft, number, presence, we_slept, ngcft_clock_ms());
+
+    if (can_send)
+    {
+        ngcft_send_state(ft, tox, number, ngcft_clock_ms());
+    }
+}
+
+/* ================================================================== */
 /* 8. The public functions                                              */
 /* ================================================================== */
 
@@ -153,6 +762,8 @@ NGCFT *ngcft_new(void)
         free(ft);
         return NULL;
     }
+
+    ft->last_iterate_time = ngcft_clock_ms();
 
     pthread_mutex_lock(&ngcft_all_lock);
     ft->next = ngcft_all;
@@ -192,6 +803,11 @@ void ngcft_kill(NGCFT *ft)
     pthread_mutex_unlock(&ngcft_all_lock);
 
     /* Nobody else is here any more. */
+    while (ft->transfers != NULL)
+    {
+        ngcft_remove_transfer(ft, ft->transfers);
+    }
+
     pthread_mutex_destroy(&ft->lock);
     free(ft);
 }
@@ -253,5 +869,124 @@ void ngcft_set_on_ended_cb(NGCFT *ft, ngcft_on_ended_cb *callback, void *user_da
 
     ft->on_ended = callback;
     ft->on_ended_data = user_data;
+    ngcft_leave(ft);
+}
+
+/* Are the parameters of a new transfer possible? */
+static bool ngcft_ids_are_ok(const uint8_t *group_id, const uint8_t *sender_key,
+                             const uint8_t *receiver_key, const uint8_t *file_id)
+{
+    if (group_id == NULL || sender_key == NULL || receiver_key == NULL || file_id == NULL)
+    {
+        return false;
+    }
+
+    return !ngcft_same_id(sender_key, receiver_key);
+}
+
+/* Start a new transfer for the app. Returns NULL if it is not possible now.
+ * Call with the lock. */
+static NGCFT_Transfer *ngcft_start_transfer(NGCFT *ft, const NGCFT_Key *key, bool i_am_sender,
+                                            NGCFT_State state)
+{
+    uint64_t now = ngcft_clock_ms();
+    NGCFT_Transfer *old = ngcft_find_key(ft, key);
+
+    if (old != NULL)
+    {
+        return NULL;
+    }
+
+    if (ngcft_count_transfers(ft, key, i_am_sender) >= NGCFT_MAX_TRANSFERS)
+    {
+        return NULL;
+    }
+
+    NGCFT_Transfer *t = ngcft_add_transfer(ft, key, i_am_sender, state, now);
+    return t;
+}
+
+bool ngcft_offer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
+                 const uint8_t *receiver_key, const uint8_t *file_id,
+                 uint32_t kind, uint64_t file_size, const uint8_t *filename,
+                 size_t filename_length)
+{
+    if (!ngcft_ids_are_ok(group_id, sender_key, receiver_key, file_id))
+    {
+        return false;
+    }
+
+    if (filename_length > NGCFT_FILENAME_SIZE || (filename == NULL && filename_length > 0))
+    {
+        return false;
+    }
+
+    if (!ngcft_enter(ft))
+    {
+        return false;
+    }
+
+    NGCFT_Key key = ngcft_make_key(group_id, sender_key, receiver_key, file_id);
+    NGCFT_Transfer *t = ngcft_start_transfer(ft, &key, true, NGCFT_STATE_OFFERED);
+
+    if (t != NULL)
+    {
+        t->kind = kind;
+        t->file_size = file_size;
+        t->filename_length = ngcft_copy_filename(t->filename, filename, filename_length);
+    }
+
+    ngcft_leave(ft);
+    return t != NULL;
+}
+
+void ngcft_iterate(NGCFT *ft, Tox *tox)
+{
+    if (tox == NULL || !ngcft_enter(ft))
+    {
+        return;
+    }
+
+    if (ft->is_iterating)
+    {
+        ngcft_leave(ft);   /* another thread does it already, or we are in a callback */
+        return;
+    }
+
+    ft->is_iterating = true;
+    ft->iterate_thread = pthread_self();
+
+    uint64_t now = ngcft_clock_ms();
+    bool we_slept = now - ft->last_iterate_time > NGCFT_SLEEP_TIME;
+    ft->last_iterate_time = now;
+    pthread_mutex_unlock(&ft->lock);   /* but we stay in ft->users */
+
+    /* Walk through the list by number. It can change while we are here. */
+    uint64_t number = 0;
+
+    while (true)
+    {
+        pthread_mutex_lock(&ft->lock);
+        const NGCFT_Transfer *t = ft->transfers;
+
+        while (t != NULL && t->number <= number)
+        {
+            t = t->next;
+        }
+
+        if (t == NULL)
+        {
+            break;   /* we still have the lock */
+        }
+
+        number = t->number;
+        NGCFT_Key key = t->key;
+        bool i_am_sender = t->i_am_sender;
+        pthread_mutex_unlock(&ft->lock);
+
+        ngcft_iterate_transfer(ft, tox, number, &key, i_am_sender, we_slept);
+    }
+
+    ft->is_iterating = false;
     ngcft_leave(ft);
 }
