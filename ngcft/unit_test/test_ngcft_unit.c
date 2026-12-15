@@ -512,6 +512,83 @@ static bool test_packet_handler(void)
     return true;
 }
 
+/* Offer 10 files without pumping the network in between. All offers stay
+ * pending and get the transfer ids 0 to 9. */
+static bool start_ten_offers(U *a)
+{
+    uint8_t file_id[4] = { 9, 9, 9, 9 };
+    uint8_t transfer_id = 0;
+
+    for (int i = 0; i < 10; i++)
+    {
+        bool ok = ngcft_start(a->ft, a->tox, 0, 1, 1, file_id, 4, 1000, &transfer_id);
+
+        if (!ok)
+        {
+            return false;
+        }
+    }
+
+    return transfer_id == 9;
+}
+
+/* Packets from solanaceae_ngc_ft1 must not touch our transfers.
+ * FT1_HAVE (0x8E) starts with file kind 9. INIT_DENY used 0x8E before,
+ * so that packet cancelled our transfer 9. */
+static bool test_solanaceae_ids_ignored(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    T_ASSERT_TRUE(start_ten_offers(&a), "10 offers pending");
+
+    const uint8_t ft1_message[5] = { 0x8D, 9, 0, 0, 0 };
+    const uint8_t ft1_have[5] = { 0x8E, 9, 0, 0, 0 };
+    ngcft_feed(a.tox, 0, 1, ft1_message, sizeof(ft1_message), a.ft);
+    ngcft_feed(a.tox, 0, 1, ft1_have, sizeof(ft1_have), a.ft);
+    T_ASSERT_INT_EQ(a.ended_count, 0, "no transfer ended");
+
+    teardown(&a, &b);
+    return true;
+}
+
+/* Pin the wire values of STOP (0xB0) and INIT_DENY (0xB1). */
+static bool test_stop_and_deny_ids(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    T_ASSERT_TRUE(start_ten_offers(&a), "10 offers pending");
+
+    const uint8_t stop[3] = { 0xB0, 8, 0 };
+    ngcft_feed(a.tox, 0, 1, stop, sizeof(stop), a.ft);
+    T_ASSERT_INT_EQ(a.ended_count, 1, "0xB0 ended one transfer");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_STOPPED_REMOTE, "0xB0 is STOP");
+
+    const uint8_t deny[2] = { 0xB1, 9 };
+    ngcft_feed(a.tox, 0, 1, deny, sizeof(deny), a.ft);
+    T_ASSERT_INT_EQ(a.ended_count, 2, "0xB1 ended one more transfer");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_DENIED, "0xB1 is INIT_DENY");
+
+    teardown(&a, &b);
+    return true;
+}
+
+/* Our own ids are refused, the ids of solanaceae are free for the app. */
+static bool test_reserved_ids(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+
+    T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0x88, on_packet, &a), "0x88 reserved");
+    T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0x8C, on_packet, &a), "0x8C reserved");
+    T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0xB0, on_packet, &a), "0xB0 reserved");
+    T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0xB1, on_packet, &a), "0xB1 reserved");
+    T_ASSERT_TRUE(ngcft_set_packet_handler(a.ft, 0x8D, on_packet, &a), "0x8D free");
+    T_ASSERT_TRUE(ngcft_set_packet_handler(a.ft, 0x8E, on_packet, &a), "0x8E free");
+
+    teardown(&a, &b);
+    return true;
+}
+
 int main(void)
 {
     TEST_SUITE("ngcft unit / core behaviour");
@@ -526,6 +603,9 @@ int main(void)
     RUN_TEST(test_file_id_echo);
     RUN_TEST(test_reentrant_callback);
     RUN_TEST(test_packet_handler);
+    RUN_TEST(test_solanaceae_ids_ignored);
+    RUN_TEST(test_stop_and_deny_ids);
+    RUN_TEST(test_reserved_ids);
     SUITE_END();
 
     return test_summary("ngcft unit");
