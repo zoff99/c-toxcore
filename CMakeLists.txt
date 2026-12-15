@@ -346,8 +346,8 @@ set(toxcore_PKGCONFIG_REQUIRES ${toxcore_PKGCONFIG_REQUIRES} libsodium)
 set(toxcore_API_HEADERS
   ${toxcore_SOURCE_DIR}/toxcore/tox.h^tox
   ${toxcore_SOURCE_DIR}/toxutil/toxutil.h^tox
-  ${toxcore_SOURCE_DIR}/ngc_ppeerlist/mid_roster.h^tox
-  ${toxcore_SOURCE_DIR}/ngcft/ngcft.h^tox
+  ${toxcore_SOURCE_DIR}/ngc_ppeerlist/mid_roster.h^mid
+  ${toxcore_SOURCE_DIR}/ngcft/ngcft.h^ngcft
   ${toxcore_SOURCE_DIR}/toxcore/tox_events.h^tox
   ${toxcore_SOURCE_DIR}/toxcore/tox_dispatch.h^tox)
 
