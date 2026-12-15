@@ -17076,7 +17076,10 @@ extern "C" {
  * ngcft_request() and ngcft_start() return false for any other size. */
 #define NGCFT_FILE_ID_SIZE 32
 
-/* Maximum size of a filename in bytes (like TOX_MAX_FILENAME_LENGTH). */
+/* Size of the filename field in the INIT packet, and so also the longest
+ * filename in bytes (like TOX_MAX_FILENAME_LENGTH). The field always has
+ * this size. Shorter names are filled up with null bytes. A name with
+ * exactly 255 bytes fills the whole field and has NO null byte. */
 #define NGCFT_MAX_FILENAME 255
 
 /* Maximum chunks in flight per transfer (send window cap). */
@@ -17127,8 +17130,11 @@ typedef void ngcft_recv_request_cb(
 /* A peer offers you a file. Return true to accept, false to deny.
  * The library sends INIT_ACK or INIT_DENY for you afterwards.
  *
- * filename is never NULL and always ends with a zero byte, which is not
- * counted in filename_size. filename_size is 0 if there is no name.
+ * filename is never NULL. The library always adds a null byte after the
+ * name (also after a 255 byte name), so you can use it as a C string.
+ * filename_size does not count that null byte.
+ * filename_size is 0 if the peer sent no name (only null bytes).
+ * filename is always valid UTF-8: broken bytes were replaced with '_'.
  * SECURITY: the peer picked this name. Before you use it as a path,
  * remove '/', '\', ".." and control characters. */
 typedef bool ngcft_recv_init_cb(
@@ -17180,6 +17186,8 @@ bool ngcft_request(
  * receives the new id (may be NULL if you don't care). The peer gets
  * recv_init_cb; data starts flowing once they accept.
  * filename is UTF-8 without any path, at most NGCFT_MAX_FILENAME bytes.
+ * If it contains a null byte, the name ends there. Broken UTF-8 bytes are
+ * sent as '_'.
  * Use NULL and 0 to send no filename. */
 bool ngcft_start(
     NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
@@ -99625,8 +99633,7 @@ typedef struct ngcft_send_transfer
     uint32_t generation;      /* guards against transfer_id reuse */
     uint32_t file_kind;
     uint8_t file_id[NGCFT_FILE_ID_SIZE];
-    uint8_t filename[NGCFT_MAX_FILENAME];
-    size_t filename_size;
+    uint8_t filename[NGCFT_MAX_FILENAME];   /* filled up with null bytes */
     uint64_t file_size;
     uint64_t pulled_bytes;    /* bytes already requested from the app */
     ngcft_send_state state;
@@ -99946,6 +99953,100 @@ static bool ngcft_send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
     return ok;
 }
 
+/* Length of a filename: it ends at the first null byte, or at the end of
+ * the field if there is no null byte. */
+static size_t ngcft_filename_length(const uint8_t *filename, size_t max_length)
+{
+    size_t length = 0;
+
+    while (length < max_length && filename[length] != 0)
+    {
+        length++;
+    }
+
+    return length;
+}
+
+/* Size of the UTF-8 character at p (1 to 4 bytes), or 0 if it is broken.
+ * bytes_left says how many bytes may be read. */
+static size_t ngcft_utf8_char_size(const uint8_t *p, size_t bytes_left)
+{
+    uint8_t first = p[0];
+    size_t size;
+    uint32_t code;        /* the unicode number of the character */
+    uint32_t min_code;    /* smaller numbers must use fewer bytes */
+
+    if (first < 0x80)
+    {
+        return 1;         /* plain ASCII */
+    }
+    else if ((first & 0xE0) == 0xC0)
+    {
+        size = 2;
+        code = first & 0x1F;
+        min_code = 0x80;
+    }
+    else if ((first & 0xF0) == 0xE0)
+    {
+        size = 3;
+        code = first & 0x0F;
+        min_code = 0x800;
+    }
+    else if ((first & 0xF8) == 0xF0)
+    {
+        size = 4;
+        code = first & 0x07;
+        min_code = 0x10000;
+    }
+    else
+    {
+        return 0;         /* no character can start with this byte */
+    }
+
+    if (size > bytes_left)
+    {
+        return 0;         /* the name ends in the middle of a character */
+    }
+
+    for (size_t i = 1; i < size; i++)
+    {
+        if ((p[i] & 0xC0) != 0x80)
+        {
+            return 0;     /* not a continuation byte */
+        }
+
+        code = (code << 6) | (p[i] & 0x3F);
+    }
+
+    bool is_surrogate = code >= 0xD800 && code <= 0xDFFF;
+
+    if (code < min_code || code > 0x10FFFF || is_surrogate)
+    {
+        return 0;         /* these numbers are not allowed in UTF-8 */
+    }
+
+    return size;
+}
+
+/* Replace every broken UTF-8 byte with '_'. The length stays the same. */
+static void ngcft_fix_utf8(uint8_t *text, size_t length)
+{
+    size_t pos = 0;
+
+    while (pos < length)
+    {
+        size_t char_size = ngcft_utf8_char_size(text + pos, length - pos);
+
+        if (char_size == 0)
+        {
+            text[pos] = '_';
+            char_size = 1;
+        }
+
+        pos += char_size;
+    }
+}
+
 static void ngcft_send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
                              uint32_t kind, const uint8_t *id)
 {
@@ -99972,8 +100073,8 @@ static void ngcft_send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
     buf[len++] = t->transfer_id;
     memcpy(buf + len, t->file_id, NGCFT_FILE_ID_SIZE);
     len += NGCFT_FILE_ID_SIZE;
-    memcpy(buf + len, t->filename, t->filename_size);
-    len += t->filename_size;
+    memcpy(buf + len, t->filename, NGCFT_MAX_FILENAME);
+    len += NGCFT_MAX_FILENAME;
     ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
@@ -100342,24 +100443,18 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     uint8_t tf = data[pos];
     pos += 1;
 
-    if (len - pos < NGCFT_FILE_ID_SIZE)
+    if (len - pos != NGCFT_FILE_ID_SIZE + NGCFT_MAX_FILENAME)
     {
-        NGCFT_LOG("init: file_id is too short, dropped\n");
+        NGCFT_LOG("init: wrong packet length, dropped\n");
         return;
     }
 
     const uint8_t *file_id = data + pos;
     pos += NGCFT_FILE_ID_SIZE;
 
-    /* the filename is the rest of the packet, it can be empty */
+    /* 0 if the field has only null bytes: the peer sent no name */
     const uint8_t *filename = data + pos;
-    size_t filename_size = len - pos;
-
-    if (filename_size > NGCFT_MAX_FILENAME)
-    {
-        NGCFT_LOG("init: filename too long, dropped\n");
-        return;
-    }
+    size_t filename_size = ngcft_filename_length(filename, NGCFT_MAX_FILENAME);
 
     if (size == 0 || size > NGCFT_MAX_FILE_SIZE)
     {
@@ -100444,6 +100539,7 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->offset = size;   /* file_size travels in the offset field */
     memcpy(ev->file_id, file_id, NGCFT_FILE_ID_SIZE);
     memcpy(ev->filename, filename, filename_size);
+    ngcft_fix_utf8(ev->filename, filename_size);   /* never trust the peer */
     ev->filename_size = filename_size;
     ngcft_enqueue_event(ft, ev);
 }
@@ -101606,11 +101702,14 @@ bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                 t->generation = ft->next_generation++;
                 t->file_kind = file_kind;
                 memcpy(t->file_id, file_id, NGCFT_FILE_ID_SIZE);
-                t->filename_size = filename_size;
 
-                if (filename_size > 0)
+                /* calloc() already filled the rest of the field with null bytes */
+                size_t name_length = ngcft_filename_length(filename, filename_size);
+
+                if (name_length > 0)
                 {
-                    memcpy(t->filename, filename, filename_size);
+                    memcpy(t->filename, filename, name_length);
+                    ngcft_fix_utf8(t->filename, name_length);
                 }
 
                 t->file_size = file_size;
