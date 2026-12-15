@@ -102,11 +102,14 @@ typedef struct NGCFT_Key
 
 typedef enum NGCFT_State
 {
+    /* The peer asked for a file. The app still has to say yes or no. */
+    NGCFT_STATE_ASKED,
     /* We are the sender. */
     NGCFT_STATE_OFFERED,      /* sends INIT, waits for INIT_ACK */
     NGCFT_STATE_SENDING,      /* sends DATA */
     NGCFT_STATE_PAUSED,       /* sends RESUME, waits for INIT_ACK */
     /* We are the receiver. */
+    NGCFT_STATE_REQUESTED,    /* sends REQUEST, waits for INIT */
     NGCFT_STATE_DECIDING,     /* waits for ngcft_answer() */
     NGCFT_STATE_RECEIVING,    /* gets DATA */
     /* Both. */
@@ -1006,6 +1009,42 @@ static void ngcft_refuse(NGCFT_Transfer *t, NGCFT_End_Reason reason, NGCFT_Reply
     }
 }
 
+static void ngcft_handle_request(NGCFT *ft, NGCFT_Transfer *t, const NGCFT_Key *key,
+                                 const uint8_t *data, NGCFT_Reply *reply, uint64_t now)
+{
+    if (ngcft_choose_version(data[129]) == 0)
+    {
+        ngcft_refuse(t, NGCFT_END_REASON_WRONG_VERSION, reply, now);
+        return;
+    }
+
+    if (t != NULL && (t->state == NGCFT_STATE_OFFERED || t->state == NGCFT_STATE_ENDED))
+    {
+        ngcft_start_repeat(t, now);   /* send INIT or END again */
+        return;
+    }
+
+    if (t != NULL && t->state == NGCFT_STATE_ASKED)
+    {
+        return;
+    }
+
+    if (t != NULL)
+    {
+        /* The peer has accepted this file before, and now it asks for it. So its
+         * client was restarted. The old transfer is over, start a new one. */
+        ngcft_finish_transfer(ft, t, NGCFT_END_REASON_UNKNOWN_TRANSFER);
+    }
+
+    if (ngcft_count_transfers(ft, key, true) >= NGCFT_MAX_TRANSFERS)
+    {
+        ngcft_refuse(NULL, NGCFT_END_REASON_NO_FILE, reply, now);
+        return;
+    }
+
+    ngcft_add_transfer(ft, key, true, NGCFT_STATE_ASKED, now);
+}
+
 static void ngcft_handle_init(NGCFT *ft, NGCFT_Transfer *t, const NGCFT_Key *key,
                               const uint8_t *data, NGCFT_Reply *reply, uint64_t now)
 {
@@ -1346,6 +1385,12 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
 
     switch (data[0])
     {
+        case NGCFT_PACKET_REQUEST:
+        {
+            ngcft_handle_request(ft, t, key, data, &reply, now);
+            break;
+        }
+
         case NGCFT_PACKET_INIT:
         {
             ngcft_handle_init(ft, t, key, data, &reply, now);
@@ -1626,6 +1671,57 @@ static void ngcft_tell_offer(NGCFT *ft, Tox *tox, uint64_t number)
     }
 }
 
+static void ngcft_tell_request(NGCFT *ft, Tox *tox, uint64_t number)
+{
+    NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    if (t->state != NGCFT_STATE_ASKED)
+    {
+        pthread_mutex_unlock(&ft->lock);
+        return;
+    }
+
+    NGCFT_Key key = t->key;
+    ngcft_on_request_cb *callback = ft->on_request;
+    void *user_data = ft->on_request_data;
+    pthread_mutex_unlock(&ft->lock);
+
+    bool has_file = false;
+
+    if (callback != NULL)
+    {
+        has_file = callback(tox, key.group_id, key.sender_key, key.receiver_key, key.file_id,
+                            user_data);
+    }
+
+    t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    /* If the app has called ngcft_offer(), the state is OFFERED now. */
+    bool is_offered = t->state != NGCFT_STATE_ASKED;
+
+    if (!is_offered)
+    {
+        ngcft_remove_transfer(ft, t);
+    }
+
+    pthread_mutex_unlock(&ft->lock);
+
+    if (!is_offered && !has_file)
+    {
+        ngcft_send_header(tox, &key, true, NGCFT_PACKET_END, NGCFT_END_REASON_NO_FILE);
+    }
+}
+
 static void ngcft_tell_ended(NGCFT *ft, Tox *tox, uint64_t number)
 {
     NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
@@ -1699,6 +1795,7 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
         case NGCFT_STATE_OFFERED:
         case NGCFT_STATE_PAUSED:
         case NGCFT_STATE_RECEIVING:
+        case NGCFT_STATE_REQUESTED:
         case NGCFT_STATE_ENDED:
         {
             is_due = ngcft_repeat_is_due(t, now);
@@ -1732,6 +1829,13 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
             case NGCFT_STATE_OFFERED:
             {
                 is_sent = ngcft_send_init(tox, &copy);
+                break;
+            }
+
+            case NGCFT_STATE_REQUESTED:
+            {
+                is_sent = ngcft_send_header(tox, &copy.key, copy.i_am_sender,
+                                            NGCFT_PACKET_REQUEST, NGCFT_VERSION);
                 break;
             }
 
@@ -1967,6 +2071,7 @@ static void ngcft_iterate_transfer(NGCFT *ft, Tox *tox, uint64_t number, const N
 
     ngcft_write_chunks(ft, tox, number);
     ngcft_tell_offer(ft, tox, number);
+    ngcft_tell_request(ft, tox, number);
 
     if (can_send)
     {
@@ -2145,6 +2250,16 @@ static NGCFT_Transfer *ngcft_start_transfer(NGCFT *ft, const NGCFT_Key *key, boo
 
     NGCFT_Transfer *old = ngcft_find_key(ft, key);
 
+    if (old != NULL && old->state == NGCFT_STATE_ASKED)
+    {
+        /* The peer has asked for this file. Use this transfer. */
+        old->state = state;
+        old->app_knows = true;
+        old->last_progress = now;
+        ngcft_start_repeat(old, now);
+        return old;
+    }
+
     if (old != NULL && old->state != NGCFT_STATE_ENDED)
     {
         return NULL;
@@ -2201,6 +2316,25 @@ bool ngcft_offer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
         t->filename_length = ngcft_copy_filename(t->filename, filename, filename_length);
     }
 
+    ngcft_leave(ft);
+    return t != NULL;
+}
+
+bool ngcft_request(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
+                   const uint8_t *receiver_key, const uint8_t *file_id)
+{
+    if (!ngcft_ids_are_ok(group_id, sender_key, receiver_key, file_id))
+    {
+        return false;
+    }
+
+    if (!ngcft_enter(ft))
+    {
+        return false;
+    }
+
+    NGCFT_Key key = ngcft_make_key(group_id, sender_key, receiver_key, file_id);
+    NGCFT_Transfer *t = ngcft_start_transfer(ft, &key, false, NGCFT_STATE_REQUESTED);
     ngcft_leave(ft);
     return t != NULL;
 }
