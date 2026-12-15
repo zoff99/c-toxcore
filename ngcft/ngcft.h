@@ -141,6 +141,7 @@ typedef void ngcft_recv_request_cb(
  * name (also after a 255 byte name), so you can use it as a C string.
  * filename_size does not count that null byte.
  * filename_size is 0 if the peer sent no name (only null bytes).
+ * filename is always valid UTF-8: broken bytes were replaced with '_'.
  * SECURITY: the peer picked this name. Before you use it as a path,
  * remove '/', '\', ".." and control characters. */
 typedef bool ngcft_recv_init_cb(
@@ -192,7 +193,8 @@ bool ngcft_request(
  * receives the new id (may be NULL if you don't care). The peer gets
  * recv_init_cb; data starts flowing once they accept.
  * filename is UTF-8 without any path, at most NGCFT_MAX_FILENAME bytes.
- * If it contains a null byte, the name ends there.
+ * If it contains a null byte, the name ends there. Broken UTF-8 bytes are
+ * sent as '_'.
  * Use NULL and 0 to send no filename. */
 bool ngcft_start(
     NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
