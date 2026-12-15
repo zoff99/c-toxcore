@@ -230,6 +230,9 @@ static Slot *slot_free(App *app)
     return NULL;
 }
 
+/* tox1 sends this name, tox2 checks it. It has a space and UTF-8 bytes. */
+static const char *test_filename = "my caf\xC3\xA9 photo.jpg";
+
 /* ---------------- ngcft callbacks (fire WITHOUT the ngcft lock) ---------------- */
 
 static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
@@ -288,6 +291,15 @@ static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
     dbg(2, "[%d] recv_init: g=%u peer=%u kind=%u id_size=%zu tf=%u size=%llu\n",
         app->num, group_number, peer_id, file_kind, file_id_size,
         transfer_id, (unsigned long long)file_size);
+
+    if (filename_size != strlen(test_filename)
+        || memcmp(filename, test_filename, filename_size) != 0)
+    {
+        dbg(0, "[%d] recv_init: FAIL: wrong filename, denying\n", app->num);
+        return false;
+    }
+
+    dbg(2, "[%d] recv_init: filename='%s' is correct\n", app->num, (const char *)filename);
 
     if (app->deny_next)
     {
@@ -664,7 +676,8 @@ static bool start_send(App *app, uint32_t peer_id, uint32_t kind,
 
     uint8_t tf = 0;
     bool ok = ngcft_start(app->ft, app->tox, app->group, peer_id,
-                          kind, id, id_size, size, NULL, 0, &tf);
+                          kind, id, id_size, size,
+                          (const uint8_t *)test_filename, strlen(test_filename), &tf);
     s->tf = tf;
     *out_tf = tf;
     dbg(2, "[%d] start_send: kind=%u size=%llu seed=%u -> ok=%d tf=%u\n",
