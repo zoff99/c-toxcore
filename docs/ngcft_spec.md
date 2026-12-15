@@ -489,7 +489,7 @@ END(FILE_CHANGED).
          write it into the file
          my position = my position + size of the chunk
 
- send DATA_ACK with my position and the bits
+ remember: a DATA_ACK is needed
 
  my position == file_size?
      end with END(COMPLETE)
@@ -503,9 +503,15 @@ You need at most 32 buffers: the chunk goes into buffer `(position / 1336) % 32`
 * There is no check of the content at the end. Tox encrypts and checks every packet, so the
   bytes are exactly what the sender has sent.
 
+**One DATA_ACK for many chunks.** Do not send a DATA_ACK for each DATA packet. Only remember
+that one is needed, and send **one** in each round of your loop. It always describes the whole
+situation, so nothing is lost, and it saves a lot of data. A chunk that you already have also
+needs a DATA_ACK, because the last one could be lost.
+
 **Every 10 to 50 ms:**
 
 ```text
+ a DATA_ACK is needed?                   send one, with my position and the bits
  REQUESTED:                              send REQUEST, and repeat it
  RECEIVING, 30 s without progress:       send RESUME,  and repeat it
 ```
@@ -1056,32 +1062,32 @@ bytes.
 
 | lost packets | chunks sent | sender sends | receiver sends | total | overhead |
 |---|---|---|---|---|---|
-| 0% | 82 | 121 KB | 21 KB | **142 KB** | **+42%** |
-| 1% | 83 | 122 KB | 21 KB | **143 KB** | +43% |
-| 5% | 86 | 127 KB | 21 KB | **148 KB** | +48% |
-| 20% | 105 | 155 KB | 22 KB | **176 KB** | +77% |
+| 0% | 75 | 111 KB | 2 KB | **113 KB** | **+13%** |
+| 1% | 76 | 112 KB | 2 KB | **115 KB** | +15% |
+| 5% | 81 | 119 KB | 4 KB | **123 KB** | +23% |
+| 20% | 105 | 154 KB | 7 KB | **161 KB** | +61% |
 
-The 42 KB without any loss are:
+The 13 KB without any loss are:
 
 | part | size |
 |---|---|
-| DATA_ACK packets, one for each chunk | 20.5 KB |
-| ngcft header and `position` in the DATA packets | 11.2 KB |
-| Tox encryption and IP/UDP of the DATA packets | 8.6 KB |
+| Tox encryption and IP/UDP of the DATA packets | 7.9 KB |
+| fingerprint, packet id and `position` in the DATA packets | 1.9 KB |
 | INIT, INIT_ACK, END, END_ACK | 1.7 KB |
+| DATA_ACK packets, one in each round of the loop (10) | 1.4 KB |
 
-The transfer key alone is about 21 KB of this (128 bytes in each of the 168 packets).
+With the full 128 bytes in each packet and one DATA_ACK for each chunk it would be 42 KB.
 
 The size of one packet on the network:
 
 ```text
-   ngcft packet                  for example 1361 (DATA) or 141 (DATA_ACK)
+   ngcft packet                  for example 1361 (DATA) or 29 (DATA_ACK)
  + 0 to 7                        Tox fills up: (1372 - ngcft packet) % 8
  + 74                            Tox encryption and header (82 if lossless)
  + 28                            IPv4 and UDP (48 with IPv6)
- = 1466 (full DATA), 250 (DATA_ACK)
+ = 1466 (full DATA), 138 (DATA_ACK)
 ```
 
-The values for 0% are calculated. The values with lost packets come from a simulation of this
-protocol, with the same loss in both directions. They do not depend much on the ping time.
-Over a TCP relay the numbers are different.
+The values come from a simulation of this protocol with a ping time of 50 ms, a loop of 20 ms
+and the same loss in both directions. Other ping times change them only a little. Over a TCP
+relay the numbers are different.
