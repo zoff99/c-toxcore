@@ -241,3 +241,10 @@ flow, deny + stop, three concurrent transfers, group delete mid-FT,
 group-number reuse, garbage flood, peer silence timeout, kill mid-FT,
 size extremes, peer-id reuse by a different peer, and leave + rejoin.
 All pass under AddressSanitizer with leak detection on.
+
+For fast, deterministic coverage without a real network, `ngcft/unit_test/`
+follows the `ngc_ppeerlist/unit_test/` blueprint: a Makefile (`make`,
+`make asan`, `make ubsan`, `make tsan`), a fork-isolated test framework,
+weak mocks of the four tox calls ngcft uses, and six test files (unit,
+boundaries, adversarial, identity, limits, threading) - 33 tests in all,
+green under Normal, ASan, UBSan and TSan.

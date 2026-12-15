@@ -1,0 +1,532 @@
+/*
+ * test_ngcft_unit.c - core ngcft behaviour: lifecycle, argument checks,
+ * a clean transfer, the request flow, deny, stop from both sides, unique
+ * transfer ids, file-id echo, re-entrant callbacks and the raw packet
+ * handler. Uses the deterministic mock pump (see tox_mocks.c).
+ */
+#include "test_framework.h"
+#include "ngcft.h"
+
+#include <unistd.h>
+
+/* Mock controls (defined in tox_mocks.c). */
+Tox *mock_tox_new(void *user_data);
+void mock_tox_kill(Tox *tox);
+void mock_pair(Tox *a, Tox *b);
+void mock_set_delivery(Tox *tox, void (*cb)(Tox *, uint32_t, uint32_t,
+                       const uint8_t *, size_t, void *), void *user_data);
+void mock_reset(void);
+int  mock_pump(void);
+void mock_set_connection(Tox_Connection conn);
+
+#define CHUNK 496u
+
+static uint8_t pattern_byte(uint64_t offset, uint32_t seed)
+{
+    return (uint8_t)((offset * 7u + seed * 13u + 11u) & 0xffu);
+}
+
+typedef struct U
+{
+    Tox *tox;
+    NGCFT *ft;
+    bool accept;
+    int recv_init_count;
+    int request_count;
+    int ended_count;
+    int packet_count;
+    NGCFT_End_Reason last_reason;
+    uint8_t last_tf;
+    uint64_t recv_bytes;
+    uint64_t pulled;
+    bool recv_ok;
+    uint32_t seed;
+    uint8_t file_id_seen[64];
+    size_t file_id_size;
+    uint32_t request_kind;
+    uint8_t packet_id_seen;
+} U;
+
+static void deliver(Tox *tox, uint32_t g, uint32_t p,
+                    const uint8_t *data, size_t len, void *ud)
+{
+    ngcft_feed(tox, g, p, data, len, (NGCFT *)ud);
+}
+
+static void on_request(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
+                       const uint8_t *file_id, size_t file_id_size, void *ud)
+{
+    U *u = (U *)ud;
+    u->request_count++;
+    u->request_kind = kind;
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)file_id;
+    (void)file_id_size;
+}
+
+static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
+                    const uint8_t *file_id, size_t file_id_size,
+                    uint8_t tf, uint64_t size, void *ud)
+{
+    U *u = (U *)ud;
+    u->recv_init_count++;
+    u->last_tf = tf;
+    u->recv_bytes = 0;
+    u->recv_ok = true;
+    u->file_id_size = file_id_size <= 64 ? file_id_size : 64;
+    memcpy(u->file_id_seen, file_id, u->file_id_size);
+    u->seed = file_id_size > 0 ? file_id[0] : 0;
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)kind;
+    (void)size;
+    return u->accept;
+}
+
+static void on_send_data(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+                         uint64_t offset, uint8_t *out, size_t n, void *ud)
+{
+    U *u = (U *)ud;
+
+    for (size_t i = 0; i < n; i++)
+    {
+        out[i] = pattern_byte(offset + i, u->seed);
+    }
+
+    u->pulled += n;
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)tf;
+}
+
+static void on_recv_data(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+                         uint64_t offset, const uint8_t *data, size_t n, void *ud)
+{
+    U *u = (U *)ud;
+
+    for (size_t i = 0; i < n; i++)
+    {
+        if (data[i] != pattern_byte(offset + i, u->seed))
+        {
+            u->recv_ok = false;
+        }
+    }
+
+    u->recv_bytes += n;
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)tf;
+}
+
+static void on_ended(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+                     NGCFT_End_Reason reason, void *ud)
+{
+    U *u = (U *)ud;
+    u->ended_count++;
+    u->last_reason = reason;
+    u->last_tf = tf;
+    (void)tox;
+    (void)g;
+    (void)p;
+}
+
+__attribute__((unused)) static void on_packet(Tox *tox, uint32_t g, uint32_t p, uint8_t id,
+                      const uint8_t *payload, size_t n, void *ud)
+{
+    U *u = (U *)ud;
+    u->packet_count++;
+    u->packet_id_seen = id;
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)payload;
+    (void)n;
+}
+
+static void setup(U *a, U *b, const NGCFT_Options *opts)
+{
+    memset(a, 0, sizeof(*a));
+    memset(b, 0, sizeof(*b));
+    a->accept = true;
+    b->accept = true;
+    a->recv_ok = true;
+    b->recv_ok = true;
+
+    a->tox = mock_tox_new(a);
+    b->tox = mock_tox_new(b);
+    mock_pair(a->tox, b->tox);
+
+    a->ft = ngcft_new(opts);
+    b->ft = ngcft_new(opts);
+
+    ngcft_set_recv_request_cb(a->ft, on_request, a);
+    ngcft_set_recv_init_cb(a->ft, on_init, a);
+    ngcft_set_send_data_cb(a->ft, on_send_data, a);
+    ngcft_set_recv_data_cb(a->ft, on_recv_data, a);
+    ngcft_set_ended_cb(a->ft, on_ended, a);
+
+    ngcft_set_recv_request_cb(b->ft, on_request, b);
+    ngcft_set_recv_init_cb(b->ft, on_init, b);
+    ngcft_set_send_data_cb(b->ft, on_send_data, b);
+    ngcft_set_recv_data_cb(b->ft, on_recv_data, b);
+    ngcft_set_ended_cb(b->ft, on_ended, b);
+
+    mock_set_delivery(a->tox, deliver, a->ft);
+    mock_set_delivery(b->tox, deliver, b->ft);
+}
+
+static void teardown(U *a, U *b)
+{
+    ngcft_kill(a->ft);
+    ngcft_kill(b->ft);
+    mock_reset();
+    mock_tox_kill(a->tox);
+    mock_tox_kill(b->tox);
+}
+
+typedef bool (*Pred)(U *, U *);
+
+static bool pump_until(U *a, U *b, Pred pred, int max_ms)
+{
+    for (int elapsed = 0; elapsed < max_ms; elapsed++)
+    {
+        ngcft_iterate(a->ft, a->tox);
+        ngcft_iterate(b->ft, b->tox);
+        mock_pump();
+
+        if (pred(a, b))
+        {
+            return true;
+        }
+
+        usleep(1000);
+    }
+
+    return pred(a, b);
+}
+
+static bool both_ended(U *a, U *b)
+{
+    return a->ended_count >= 1 && b->ended_count >= 1;
+}
+
+__attribute__((unused)) static bool recv_flowing(U *a, U *b)
+{
+    (void)a;
+    return b->recv_bytes > 4096;
+}
+
+/* On deny the receiver never creates a transfer, so only the sender ends. */
+static bool sender_ended(U *a, U *b)
+{
+    (void)b;
+    return a->ended_count >= 1;
+}
+
+/* ------------------------------------------------------------------ */
+
+static bool test_new_kill_defaults(void)
+{
+    NGCFT *ft = ngcft_new(NULL);
+    T_ASSERT_PTR_NOT_NULL(ft, "ngcft_new(NULL) should succeed");
+    ngcft_set_recv_init_cb(ft, NULL, NULL);
+    ngcft_set_ended_cb(ft, NULL, NULL);
+    ngcft_kill(ft);
+
+    NGCFT_Options opts;
+    opts.init_retry_timeout = 1.0f;
+    opts.give_up_timeout = 5.0f;
+    opts.max_window_chunks = 8;
+    NGCFT *ft2 = ngcft_new(&opts);
+    T_ASSERT_PTR_NOT_NULL(ft2, "ngcft_new(opts) should succeed");
+    ngcft_kill(ft2);
+
+    ngcft_kill(NULL);   /* must be a safe no-op */
+    return true;
+}
+
+static bool test_invalid_args(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    uint8_t id[4] = { 1, 2, 3, 4 };
+    uint8_t tf = 0;
+
+    T_ASSERT_FALSE(ngcft_start(NULL, a.tox, 0, 1, 1, id, 4, 100, &tf),
+                   "start with NULL ft must fail");
+    T_ASSERT_FALSE(ngcft_start(a.ft, NULL, 0, 1, 1, id, 4, 100, &tf),
+                   "start with NULL tox must fail");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, NULL, 4, 100, &tf),
+                   "start with NULL file_id must fail");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 65, 100, &tf),
+                   "start with oversized file_id must fail");
+    /* An empty file_id and a NULL out_transfer_id are both allowed. */
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 100, &tf),
+                  "start with empty file_id is accepted");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100, NULL),
+                  "start with NULL out_transfer_id is accepted");
+
+    /* Offline peer must be refused. */
+    mock_set_connection(TOX_CONNECTION_NONE);
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100, &tf),
+                   "start to offline peer must fail");
+    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, 4),
+                   "request to offline peer must fail");
+    mock_set_connection(TOX_CONNECTION_UDP);
+
+    T_ASSERT_FALSE(ngcft_stop(a.ft, a.tox, 0, 1, 99, 0),
+                   "stop of unknown transfer must fail");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_clean_transfer(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 0x42;
+
+    uint8_t id[4] = { 0x42, 0xaa, 0xbb, 0xcc };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 50000, &tf),
+                  "start should succeed");
+
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000),
+                  "transfer should complete");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_COMPLETED, "sender completed");
+    T_ASSERT_INT_EQ(b.last_reason, NGCFT_END_COMPLETED, "receiver completed");
+    T_ASSERT_INT_EQ(b.recv_bytes, 50000, "receiver got all bytes");
+    T_ASSERT_INT_EQ(a.pulled, 50000, "sender pulled all bytes");
+    T_ASSERT_TRUE(b.recv_ok, "received data must match the pattern");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_request_flow(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 0x77;
+
+    uint8_t id[4] = { 0x77, 1, 2, 3 };
+    /* b asks a for the file; a's request callback offers it. */
+    T_ASSERT_TRUE(ngcft_request(b.ft, b.tox, 0, 1, 1, id, 4),
+                  "request should succeed");
+
+    for (int i = 0; i < 200 && a.request_count == 0; i++)
+    {
+        ngcft_iterate(a.ft, a.tox);
+        ngcft_iterate(b.ft, b.tox);
+        mock_pump();
+        usleep(1000);
+    }
+
+    T_ASSERT_INT_EQ(a.request_count, 1, "sender saw the request");
+    T_ASSERT_INT_EQ(a.request_kind, 1, "request kind echoed");
+
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 30000, &tf),
+                  "sender offers after request");
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "request transfer completes");
+    T_ASSERT_INT_EQ(b.recv_bytes, 30000, "receiver got all bytes");
+    T_ASSERT_TRUE(b.recv_ok, "data matches");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_deny(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    b.accept = false;   /* receiver refuses */
+    a.seed = 1;
+
+    uint8_t id[4] = { 1, 2, 3, 4 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 10000, &tf),
+                  "start should succeed");
+    T_ASSERT_TRUE(pump_until(&a, &b, sender_ended, 8000), "deny should end sender");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_DENIED, "sender sees DENIED");
+    T_ASSERT_INT_EQ(b.recv_bytes, 0, "no data accepted on deny");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_stop_local(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 9;
+
+    uint8_t id[4] = { 9, 9, 9, 9 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf),
+                  "start should succeed");
+    T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "data should flow");
+
+    T_ASSERT_TRUE(ngcft_stop(a.ft, a.tox, 0, 1, tf, 0), "local stop succeeds");
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "stop ends both");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_STOPPED_LOCAL, "local side STOPPED_LOCAL");
+    T_ASSERT_INT_EQ(b.last_reason, NGCFT_END_STOPPED_REMOTE, "peer side STOPPED_REMOTE");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_stop_remote(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 5;
+
+    uint8_t id[4] = { 5, 5, 5, 5 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf),
+                  "start should succeed");
+    T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "data should flow");
+
+    T_ASSERT_TRUE(ngcft_stop(b.ft, b.tox, 0, 1, b.last_tf, 0), "remote stop succeeds");
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "stop ends both");
+    T_ASSERT_INT_EQ(b.last_reason, NGCFT_END_STOPPED_LOCAL, "stopper STOPPED_LOCAL");
+    T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_STOPPED_REMOTE, "sender STOPPED_REMOTE");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_tf_unique(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 3;
+
+    uint8_t id1[4] = { 3, 1, 1, 1 };
+    uint8_t id2[4] = { 3, 2, 2, 2 };
+    uint8_t tf1 = 0;
+    uint8_t tf2 = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id1, 4, 20000, &tf1), "start 1");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, 4, 20000, &tf2), "start 2");
+    T_ASSERT_TRUE(tf1 != tf2, "two transfers must get distinct ids");
+
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "both complete");
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_file_id_echo(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 0xAB;
+
+    uint8_t id[8] = { 0xAB, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 8, 1000, &tf), "start");
+    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "complete");
+    T_ASSERT_INT_EQ(b.file_id_size, 8, "file id size echoed");
+    T_ASSERT_MEM_EQ(b.file_id_seen, id, 8, "file id bytes echoed exactly");
+
+    teardown(&a, &b);
+    return true;
+}
+
+/* The ended callback re-enters the API: must not deadlock or crash. */
+static bool g_reentrant_ok;
+static NGCFT *g_reentrant_ft;
+static Tox *g_reentrant_tox;
+
+static void reentrant_ended(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+                            NGCFT_End_Reason reason, void *ud)
+{
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)tf;
+    (void)reason;
+    (void)ud;
+    ngcft_iterate(g_reentrant_ft, g_reentrant_tox);
+    ngcft_stop(g_reentrant_ft, g_reentrant_tox, 0, 1, 200, 0);
+    g_reentrant_ok = true;
+}
+
+static bool reentry_done(U *a, U *b)
+{
+    (void)a;
+    return g_reentrant_ok && b->ended_count >= 1;
+}
+
+static bool test_reentrant_callback(void)
+{
+    NGCFT_Options opts = { 1.0f, 5.0f, 16 };
+    U a, b;
+    setup(&a, &b, &opts);
+    a.seed = 2;
+    g_reentrant_ok = false;
+    g_reentrant_ft = a.ft;
+    g_reentrant_tox = a.tox;
+    ngcft_set_ended_cb(a.ft, reentrant_ended, NULL);
+
+    uint8_t id[4] = { 2, 2, 2, 2 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000, &tf), "start");
+    T_ASSERT_TRUE(pump_until(&a, &b, reentry_done, 8000), "complete");
+    T_ASSERT_TRUE(g_reentrant_ok, "re-entrant ended callback ran");
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_packet_handler(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    T_ASSERT_TRUE(ngcft_set_packet_handler(b.ft, 0x42, on_packet, &b),
+                  "register raw handler for id 0x42");
+
+    /* a sends a raw 0x42 packet straight through the mock. */
+    uint8_t raw[3] = { 0x42, 0xde, 0xad };
+    Tox_Err_Group_Send_Custom_Private_Packet err;
+    T_ASSERT_TRUE(tox_group_send_custom_private_packet(a.tox, 0, 1, true,
+                  raw, sizeof(raw), &err), "raw send succeeds");
+    mock_pump();
+    T_ASSERT_INT_EQ(b.packet_count, 1, "raw handler fired once");
+    T_ASSERT_INT_EQ(b.packet_id_seen, 0x42, "raw id delivered");
+
+    teardown(&a, &b);
+    return true;
+}
+
+int main(void)
+{
+    TEST_SUITE("ngcft unit / core behaviour");
+    RUN_TEST(test_new_kill_defaults);
+    RUN_TEST(test_invalid_args);
+    RUN_TEST(test_clean_transfer);
+    RUN_TEST(test_request_flow);
+    RUN_TEST(test_deny);
+    RUN_TEST(test_stop_local);
+    RUN_TEST(test_stop_remote);
+    RUN_TEST(test_tf_unique);
+    RUN_TEST(test_file_id_echo);
+    RUN_TEST(test_reentrant_callback);
+    RUN_TEST(test_packet_handler);
+    SUITE_END();
+
+    return test_summary("ngcft unit");
+}
