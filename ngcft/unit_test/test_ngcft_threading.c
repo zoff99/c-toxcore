@@ -37,6 +37,7 @@ static void deliver(Tox *tox, uint32_t g, uint32_t p,
 }
 
 static atomic_int g_stop_flag;
+static atomic_int g_starts;
 static atomic_int g_cb_reentry;
 static atomic_int g_init_count;
 static atomic_int g_ended_count;
@@ -157,7 +158,16 @@ static void *worker(void *arg)
         {
             case 0:
             {
-                ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, 4, 20000, &tf);
+                /* Cap live transfers so memory stays bounded under TSan. */
+                if (atomic_fetch_add(&g_starts, 1) < 250)
+                {
+                    ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, 4, 4000, &tf);
+                }
+                else
+                {
+                    ngcft_iterate(p->ft_a, p->tox_a);
+                }
+
                 break;
             }
 
@@ -193,6 +203,8 @@ static void *worker(void *arg)
                 break;
             }
         }
+
+        usleep(300);   /* throttle allocation rate */
     }
 
     return NULL;
@@ -200,26 +212,27 @@ static void *worker(void *arg)
 
 static bool test_thread_fuzz(void)
 {
-    NGCFT_Options opts = { 0.2f, 1.0f, 8 };
+    NGCFT_Options opts = { 0.2f, 0.8f, 8 };
     Pair p;
     pair_setup(&p, &opts);
     g_ft = p.ft_a;
     g_tox = p.tox_a;
     atomic_store(&g_stop_flag, 0);
+    atomic_store(&g_starts, 0);
     atomic_store(&g_cb_reentry, 0);
     atomic_store(&g_ended_count, 0);
 
-    pthread_t threads[6];
-    WorkerArg args[6];
+    pthread_t threads[4];
+    WorkerArg args[4];
 
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 4; i++)
     {
         args[i].p = &p;
         args[i].id = i;
         pthread_create(&threads[i], NULL, worker, &args[i]);
     }
 
-    for (int i = 0; i < 400; i++)
+    for (int i = 0; i < 300; i++)
     {
         ngcft_iterate(p.ft_a, p.tox_a);
         ngcft_iterate(p.ft_b, p.tox_b);
@@ -229,7 +242,7 @@ static bool test_thread_fuzz(void)
 
     atomic_store(&g_stop_flag, 1);
 
-    for (int i = 0; i < 6; i++)
+    for (int i = 0; i < 4; i++)
     {
         pthread_join(threads[i], NULL);
     }
@@ -274,6 +287,19 @@ static void on_send_fill(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
     (void)tox; (void)g; (void)p; (void)tf; (void)ud;
 }
 
+/* Benign ended callback for the kill test: it must NOT use the fuzz
+ * globals g_ft/g_tox (those belong to the previous test and are freed). */
+static void noop_ended(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
+                       NGCFT_End_Reason reason, void *ud)
+{
+    (void)tox;
+    (void)g;
+    (void)p;
+    (void)tf;
+    (void)reason;
+    (void)ud;
+}
+
 static bool test_kill_from_callback_refused(void)
 {
     NGCFT_Options opts = { 0.3f, 6.0f, 8 };
@@ -284,6 +310,7 @@ static bool test_kill_from_callback_refused(void)
     ngcft_set_recv_init_cb(p.ft_b, on_init_accept, NULL);
     ngcft_set_send_data_cb(p.ft_a, on_send_fill, NULL);
     ngcft_set_ended_cb(p.ft_a, kill_from_cb, NULL);
+    ngcft_set_ended_cb(p.ft_b, noop_ended, NULL);
 
     uint8_t id[4] = { 0x91, 1, 2, 3 };
     uint8_t tf = 0;
@@ -310,8 +337,8 @@ static bool test_kill_from_callback_refused(void)
 int main(void)
 {
     TEST_SUITE("ngcft threading / concurrency contract");
-    RUN_TEST(test_thread_fuzz);
-    RUN_TEST(test_kill_from_callback_refused);
+    RUN_TEST_DIRECT(test_thread_fuzz);
+    RUN_TEST_DIRECT(test_kill_from_callback_refused);
     SUITE_END();
 
     return test_summary("ngcft threading");

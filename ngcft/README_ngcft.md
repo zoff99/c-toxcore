@@ -245,6 +245,9 @@ All pass under AddressSanitizer with leak detection on.
 For fast, deterministic coverage without a real network, `ngcft/unit_test/`
 follows the `ngc_ppeerlist/unit_test/` blueprint: a Makefile (`make`,
 `make asan`, `make ubsan`, `make tsan`), a fork-isolated test framework,
-weak mocks of the four tox calls ngcft uses, and six test files (unit,
-boundaries, adversarial, identity, limits, threading) - 33 tests in all,
-green under Normal, ASan, UBSan and TSan.
+weak mocks of the four tox calls ngcft uses, and seven test files (unit,
+boundaries, adversarial, identity, limits, threading, mesh) - 36 tests in
+all, green under Normal, ASan, UBSan and TSan. The mesh file brings its
+own multi-peer group mock and crosses many files between several peers
+in both directions at once (including a 24-transfer four-peer mesh and a
+lossy variant), verifying every transfer byte-exact.

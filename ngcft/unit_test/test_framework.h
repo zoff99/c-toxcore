@@ -115,7 +115,7 @@ static inline void _tf_close_active_suite(void)
     } while (0)
 
 /* Read everything from a pipe into a malloc'd buffer (caller frees). */
-static char *_tf_read_all(int fd, size_t *out_len)
+__attribute__((unused)) static char *_tf_read_all(int fd, size_t *out_len)
 {
     size_t cap = 8192;
     size_t len = 0;
@@ -168,7 +168,7 @@ static char *_tf_read_all(int fd, size_t *out_len)
     return buf;
 }
 
-static void _tf_print_indented(const char *buf, size_t len)
+__attribute__((unused)) static void _tf_print_indented(const char *buf, size_t len)
 {
     size_t i = 0;
 
@@ -195,7 +195,7 @@ typedef bool (*_tf_test_fn)(void);
 
 /* Run one test in a forked child; capture its output; report PASS/FAIL.
  * A crashing child fails only this test, never the whole binary. */
-static void _tf_run_isolated(const char *name, _tf_test_fn fn)
+__attribute__((unused)) static void _tf_run_isolated(const char *name, _tf_test_fn fn)
 {
     _tests_run++;
 
@@ -293,6 +293,29 @@ static void _tf_run_isolated(const char *name, _tf_test_fn fn)
 }
 
 #define RUN_TEST(fn) _tf_run_isolated(#fn, fn)
+
+/* Run a test in-process (no fork). Use this for tests that spawn their
+ * own threads: ThreadSanitizer does not support creating threads in a
+ * forked child, so those tests must not be isolated via fork(). */
+__attribute__((unused)) static void _tf_run_direct(const char *name, _tf_test_fn fn)
+{
+    _tests_run++;
+    printf("    %-50s", name);
+    fflush(stdout);
+
+    if (fn())
+    {
+        _tests_passed++;
+        printf(C_GREEN "PASS\n" C_RESET);
+    }
+    else
+    {
+        _tests_failed++;
+        printf(C_RED "FAIL\n" C_RESET);
+    }
+}
+
+#define RUN_TEST_DIRECT(fn) _tf_run_direct(#fn, fn)
 
 #define TEST_SUITE(name) \
     do \
