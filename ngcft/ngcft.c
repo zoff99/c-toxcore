@@ -86,6 +86,10 @@
 #define NGCFT_MAX_REPEAT       (30 * 1000)
 #define NGCFT_SLEEP_TIME       (5 * 1000)        /* no ngcft_iterate() for this time: we slept */
 #define NGCFT_FIRST_RTO        1000              /* send a chunk again after this time */
+#define NGCFT_MIN_RTO          250
+#define NGCFT_MAX_RTO          7500
+#define NGCFT_MIN_RTT          1
+#define NGCFT_MAX_RTT          2000
 
 /* The 4 IDs of a transfer. The app never sees this struct. */
 typedef struct NGCFT_Key
@@ -164,6 +168,9 @@ typedef struct NGCFT_Transfer
     uint32_t window;                 /* how many chunks can be on the way */
     uint32_t rto;                    /* send a chunk again after this time */
     NGCFT_Sent_Chunk sent[NGCFT_MAX_WINDOW];
+    uint64_t best_acked;             /* the biggest value that acked ever had */
+    uint32_t acked_in_window;
+    uint32_t srtt;                   /* smoothed round trip time, 0 = not known yet */
 
     /* Only for the receiver. */
     uint64_t position;               /* the app has all bytes before this position */
@@ -1097,6 +1104,8 @@ static void ngcft_handle_init_ack(NGCFT_Transfer *t, const uint8_t *data, NGCFT_
     t->last_move = now;
     t->window = 2;
     t->rto = NGCFT_FIRST_RTO;
+    t->acked_in_window = 0;
+    t->srtt = 0;
     memset(t->sent, 0, sizeof(t->sent));
 }
 
@@ -1158,6 +1167,124 @@ static void ngcft_handle_data(NGCFT_Transfer *t, const uint8_t *data, size_t len
     t->send_data_ack = true;
 }
 
+/* The receiver has this chunk. Measure the time and make the window bigger. */
+static void ngcft_chunk_is_acked(NGCFT_Transfer *t, NGCFT_Sent_Chunk *chunk, uint64_t now)
+{
+    chunk->used = false;
+
+    if (!chunk->sent_again)
+    {
+        uint64_t rtt = now - chunk->sent_time;
+
+        if (rtt < NGCFT_MIN_RTT)
+        {
+            rtt = NGCFT_MIN_RTT;
+        }
+
+        if (rtt > NGCFT_MAX_RTT)
+        {
+            rtt = NGCFT_MAX_RTT;
+        }
+
+        if (t->srtt == 0)
+        {
+            t->srtt = (uint32_t)rtt;
+        }
+        else
+        {
+            t->srtt = (t->srtt * 7 + (uint32_t)rtt) / 8;
+        }
+
+        t->rto = t->srtt * 5 / 2;
+
+        if (t->rto < NGCFT_MIN_RTO)
+        {
+            t->rto = NGCFT_MIN_RTO;
+        }
+
+        if (t->rto > NGCFT_MAX_RTO)
+        {
+            t->rto = NGCFT_MAX_RTO;
+        }
+    }
+
+    t->acked_in_window++;
+
+    if (t->acked_in_window >= t->window)
+    {
+        t->acked_in_window = 0;
+
+        if (t->window < NGCFT_MAX_WINDOW)
+        {
+            t->window++;
+        }
+    }
+}
+
+static void ngcft_handle_data_ack(NGCFT_Transfer *t, const uint8_t *data, uint64_t now)
+{
+    uint64_t position = ngcft_get_number(data + 17, 8);
+    uint32_t chunk_bits = (uint32_t)ngcft_get_number(data + 25, 4);
+
+    if (t == NULL || t->state != NGCFT_STATE_SENDING)
+    {
+        return;
+    }
+
+    if (position < t->acked || position - t->acked > NGCFT_MAX_WINDOW * NGCFT_CHUNK_SIZE)
+    {
+        return;   /* an old packet, or nonsense */
+    }
+
+    if (position % NGCFT_CHUNK_SIZE != 0 && position != t->file_size)
+    {
+        return;
+    }
+
+    if (position > t->next_position)
+    {
+        /* INIT_ACK came twice, and the second one has set us back. The receiver
+         * already has these chunks from before. Do not send them again. */
+        t->next_position = position;
+    }
+
+    for (int i = 0; i < NGCFT_MAX_WINDOW; i++)
+    {
+        NGCFT_Sent_Chunk *chunk = &t->sent[i];
+
+        if (!chunk->used)
+        {
+            continue;
+        }
+
+        bool is_acked = chunk->position < position;
+
+        if (!is_acked)
+        {
+            /* Always smaller than 32, see ngcft_can_send_new_chunk(). */
+            uint64_t bit = (chunk->position - position) / NGCFT_CHUNK_SIZE;
+            is_acked = ((chunk_bits >> bit) & 1) != 0;
+        }
+
+        if (is_acked)
+        {
+            ngcft_chunk_is_acked(t, chunk, now);
+        }
+    }
+
+    if (position > t->acked)
+    {
+        t->acked = position;
+        t->last_move = now;
+    }
+
+    if (position > t->best_acked)
+    {
+        t->best_acked = position;
+        t->last_progress = now;
+    }
+}
+
 /* Returns what must be sent back directly. */
 static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NGCFT_Key *key,
                                        uint64_t now)
@@ -1173,6 +1300,7 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
 
     if (data[0] == NGCFT_PACKET_DATA_ACK)
     {
+        ngcft_handle_data_ack(ngcft_find_fingerprint(ft, packet), data, now);
         return reply;
     }
 
