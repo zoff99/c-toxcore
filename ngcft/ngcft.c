@@ -2303,7 +2303,13 @@ void ngcft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
 bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id,
                                ngcft_packet_cb *cb, void *user_data)
 {
-    if (packet_id == 0x00 || (packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_INIT_DENY))
+    /* ids shared with the original tox_ngc_ft1 (one continuous range) */
+    bool is_ft1_id = packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_DATA_ACK;
+
+    /* ids that only exist in ngcft */
+    bool is_ngcft_id = packet_id == NGCFT_PKT_STOP || packet_id == NGCFT_PKT_INIT_DENY;
+
+    if (packet_id == 0x00 || is_ft1_id || is_ngcft_id)
     {
         return false;   /* reserved for the transfer engine */
     }
