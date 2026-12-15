@@ -1,7 +1,7 @@
 # ngcft wire protocol, version 2
 
-> **Status: draft.** `ngcft.c` does not implement this version yet. It still speaks
-> version 1, which is described in the older versions of this file in git.
+> **Status: implemented** in `ngcft/ngcft.c`. Version 1 is described in the older versions of
+> this file in git. It can not talk to version 2.
 
 Send a file from one peer to **one** other peer in a Tox NGC group. If one of them
 goes away and comes back within 5 minutes, the transfer **continues where it stopped**.
@@ -133,7 +133,7 @@ only gives full IDs to ngcft, and only gets full IDs back. See section 12.
 | `CHUNK_SIZE` | 1336 | file bytes in one DATA packet |
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
-| `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END(NOT_WANTED). |
+| `MAX_TRANSFERS` | 64 | transfers with one peer, also the ended ones that you still remember. More offers: send END(NOT_WANTED). More requests: END(NO_FILE). |
 | `PROTOCOL_VERSION` | 2 | the newest version that you speak |
 | `PROTOCOL_VERSION_MIN` | 2 | the oldest version that you speak |
 | `TIME_LIMIT` | 5 minutes | no progress for this time: the transfer ends |
@@ -275,7 +275,9 @@ typedef enum End_Reason
     END_REASON_UNKNOWN_TRANSFER = 6,   /* I do not know it (my client was restarted) */
     END_REASON_WRONG_VERSION = 7,      /* we have no common protocol version */
 
-    /* 8 to 127 are reserved: treat them like END_REASON_STOPPED */
+    /* 8 to 127 are reserved: treat them like END_REASON_STOPPED.
+     * ngcft uses 8 (NOT_IN_GROUP) and 9 (OBSERVER) only for its own app, and
+     * sends END_REASON_STOPPED instead. */
 
     END_REASON_APP_FIRST = 128,        /* 128 to 255 are free for your app */
     END_REASON_APP_LAST = 255
@@ -1226,14 +1228,19 @@ ngcft is a black box. The app works with the **full IDs only**, in both directio
 
 | function | returns `false` if |
 |---|---|
-| `ngcft_offer()`, `ngcft_request()` | the group does not exist, your own key is not in the right place, or the peer is not in the group now |
+| `ngcft_offer()`, `ngcft_request()` | this transfer is already running, or there are too many |
 | `ngcft_answer()`, `ngcft_stop()` | ngcft has no such transfer. They also work while the peer is away. |
+
+* These functions do not ask Tox, so you can call them from any thread. ngcft checks the group and
+  your own key in the next `ngcft_iterate()`. If they are wrong, the transfer ends with
+  `NGCFT_END_REASON_NOT_IN_GROUP`. If the peer is away, ngcft waits for it.
+* ngcft has no threads. It sends packets and calls the callbacks only in `ngcft_iterate()`.
 
 * ngcft can not notice a wrong `file_id` in a new transfer.
 * ngcft copies the IDs. In a callback, the pointers are only valid until the callback returns.
   Copy the bytes if you need them later.
 
-The functions and callbacks (draft):
+The functions and callbacks. `ngcft/ngcft.h` has more details:
 
 ```c
 typedef struct NGCFT NGCFT;
@@ -1241,26 +1248,34 @@ typedef struct NGCFT NGCFT;
 /* ---- the app calls these ---- */
 
 /* Offer a file. sender_key must be your own key. */
-bool ngcft_offer(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+bool ngcft_offer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
                  const uint8_t *receiver_key, const uint8_t *file_id,
                  uint32_t kind, uint64_t file_size, const uint8_t *filename,
                  size_t filename_length);
 
 /* Ask for a file. receiver_key must be your own key. */
-bool ngcft_request(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+bool ngcft_request(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
                    const uint8_t *receiver_key, const uint8_t *file_id);
 
 /* Answer an offer. You can do this later, for example after asking the user. */
-bool ngcft_answer(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+bool ngcft_answer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
                   const uint8_t *receiver_key, const uint8_t *file_id, bool accept);
 
 /* Stop a transfer, in any direction. */
-bool ngcft_stop(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+bool ngcft_stop(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
                 const uint8_t *receiver_key, const uint8_t *file_id);
 
-/* ---- ngcft calls these ---- */
+/* Does all the work. Call it every 10 to 50 ms. */
+void ngcft_iterate(NGCFT *ft, Tox *tox);
 
-/* A peer offers you a file. Call ngcft_answer(), now or later. */
+/* Give every custom private packet to this function. */
+void ngcft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id, const uint8_t *data,
+                size_t length, void *user_data);
+
+/* ---- ngcft calls these, in ngcft_iterate() ---- */
+
+/* A peer offers you a file. Call ngcft_answer(), now or later. You also get this for a file
+ * that you have requested. */
 typedef void ngcft_on_offer_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
                                const uint8_t *receiver_key, const uint8_t *file_id,
                                uint32_t kind, uint64_t file_size, const uint8_t *filename,
@@ -1272,14 +1287,14 @@ typedef bool ngcft_on_request_cb(Tox *tox, const uint8_t *group_id, const uint8_
                                  void *user_data);
 
 /* Fill "data" with "length" bytes of the file, from "position". Return false if you can not.
- * Then ngcft ends the transfer with END_REASON_NO_FILE. */
+ * Then ngcft ends the transfer with NGCFT_END_REASON_NO_FILE. */
 typedef bool ngcft_on_read_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
                               const uint8_t *receiver_key, const uint8_t *file_id,
                               uint64_t position, uint8_t *data, size_t length, void *user_data);
 
 /* Write these bytes into the file at "position". It can start at 0 again, see section 6.
  * Return false if you can not write, for example because the disk is full. Then ngcft ends
- * the transfer with END_REASON_STOPPED. */
+ * the transfer with NGCFT_END_REASON_STOPPED. */
 typedef bool ngcft_on_write_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
                                const uint8_t *receiver_key, const uint8_t *file_id,
                                uint64_t position, const uint8_t *data, size_t length,
@@ -1288,7 +1303,7 @@ typedef bool ngcft_on_write_cb(Tox *tox, const uint8_t *group_id, const uint8_t 
 /* The transfer has ended. This is called exactly once for each transfer. */
 typedef void ngcft_on_ended_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
                                const uint8_t *receiver_key, const uint8_t *file_id,
-                               End_Reason reason, void *user_data);
+                               NGCFT_End_Reason reason, void *user_data);
 ```
 
 ## 13. Packet reference
