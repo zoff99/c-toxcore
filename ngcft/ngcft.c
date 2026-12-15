@@ -76,6 +76,7 @@
 /* Limits. */
 #define NGCFT_MAX_TRANSFERS  64     /* with one peer */
 #define NGCFT_MAX_WINDOW     32     /* chunks on the way at once */
+#define NGCFT_MAX_INBOX      4096   /* received packets that wait for ngcft_iterate() */
 
 /* Times in milliseconds. */
 #define NGCFT_TIME_LIMIT       (5 * 60 * 1000)   /* no progress: the transfer ends */
@@ -132,6 +133,24 @@ typedef struct NGCFT_Transfer
     bool peer_was_there;
 } NGCFT_Transfer;
 
+/* A received packet, and who sent it. Tox knows this for sure. */
+typedef struct NGCFT_Packet
+{
+    struct NGCFT_Packet *next;
+    uint8_t group_id[NGCFT_ID_SIZE];
+    uint8_t peer_key[NGCFT_ID_SIZE];
+    uint8_t own_key[NGCFT_ID_SIZE];
+    size_t length;
+    uint8_t data[NGCFT_MAX_PACKET_SIZE];
+} NGCFT_Packet;
+
+/* A packet that we send as a direct answer, without a transfer. */
+typedef struct NGCFT_Reply
+{
+    uint8_t packet_id;        /* 0 = no answer, NGCFT_PACKET_END or NGCFT_PACKET_END_ACK */
+    NGCFT_End_Reason reason;
+} NGCFT_Reply;
+
 struct NGCFT
 {
     struct NGCFT *next;              /* protected by ngcft_all_lock */
@@ -146,6 +165,10 @@ struct NGCFT
 
     NGCFT_Transfer *transfers;       /* the oldest first */
     uint64_t last_number;
+
+    NGCFT_Packet *inbox_first;
+    NGCFT_Packet *inbox_last;
+    uint32_t inbox_count;
 
     ngcft_on_offer_cb *on_offer;
     void *on_offer_data;
@@ -405,6 +428,72 @@ static size_t ngcft_copy_filename(uint8_t *out, const uint8_t *filename, size_t 
     }
 
     return length;
+}
+
+/* Is this a packet of ngcft with the right length? */
+static bool ngcft_length_is_ok(uint8_t packet_id, size_t length)
+{
+    switch (packet_id)
+    {
+        /* These 3 can be longer in newer versions. The extra bytes are ignored. */
+        case NGCFT_PACKET_REQUEST:
+        {
+            return length >= NGCFT_REQUEST_SIZE && length <= NGCFT_MAX_PACKET_SIZE;
+        }
+
+        case NGCFT_PACKET_INIT:
+        {
+            return length >= NGCFT_INIT_SIZE && length <= NGCFT_MAX_PACKET_SIZE;
+        }
+
+        case NGCFT_PACKET_INIT_ACK:
+        {
+            return length >= NGCFT_INIT_ACK_SIZE && length <= NGCFT_MAX_PACKET_SIZE;
+        }
+
+        case NGCFT_PACKET_DATA:
+        {
+            return length > NGCFT_DATA_HEADER_SIZE
+                   && length <= NGCFT_DATA_HEADER_SIZE + NGCFT_CHUNK_SIZE;
+        }
+
+        case NGCFT_PACKET_DATA_ACK:
+        {
+            return length == NGCFT_DATA_ACK_SIZE;
+        }
+
+        case NGCFT_PACKET_END:
+        {
+            return length == NGCFT_END_SIZE;
+        }
+
+        case NGCFT_PACKET_END_ACK:
+        case NGCFT_PACKET_RESUME:
+        {
+            return length == NGCFT_HEADER_SIZE;
+        }
+
+        default:
+        {
+            return false;
+        }
+    }
+}
+
+/* Make a reason out of the byte in an END packet. */
+static NGCFT_End_Reason ngcft_read_end_reason(uint8_t reason, bool from_sender)
+{
+    if (reason > NGCFT_END_REASON_WRONG_VERSION && reason < NGCFT_END_REASON_APP_FIRST)
+    {
+        return NGCFT_END_REASON_STOPPED;   /* reserved, maybe from a newer version */
+    }
+
+    if (reason == NGCFT_END_REASON_COMPLETE && from_sender)
+    {
+        return NGCFT_END_REASON_STOPPED;   /* only the receiver can know that */
+    }
+
+    return (NGCFT_End_Reason)reason;
 }
 
 /* ================================================================== */
@@ -710,6 +799,103 @@ static bool ngcft_send_init(const Tox *tox, const NGCFT_Transfer *t)
 }
 
 /* ================================================================== */
+/* 6. Received packets. Call all these functions with the lock.         */
+/* ================================================================== */
+
+/* Are the group and the peer, as Tox reports them, the ones in this key?
+ * And may this peer send this packet? */
+static bool ngcft_sender_is_ok(const NGCFT_Packet *packet, const NGCFT_Key *key)
+{
+    if (!ngcft_same_id(packet->group_id, key->group_id))
+    {
+        return false;
+    }
+
+    bool from_sender = ngcft_same_id(packet->peer_key, key->sender_key)
+                       && ngcft_same_id(packet->own_key, key->receiver_key);
+    bool from_receiver = ngcft_same_id(packet->peer_key, key->receiver_key)
+                         && ngcft_same_id(packet->own_key, key->sender_key);
+
+    switch (packet->data[0])
+    {
+        case NGCFT_PACKET_INIT:
+        case NGCFT_PACKET_DATA:
+        {
+            return from_sender;
+        }
+
+        case NGCFT_PACKET_REQUEST:
+        case NGCFT_PACKET_INIT_ACK:
+        case NGCFT_PACKET_DATA_ACK:
+        {
+            return from_receiver;
+        }
+
+        default:
+        {
+            return from_sender || from_receiver;   /* END, END_ACK, RESUME */
+        }
+    }
+}
+
+/* Returns what must be sent back directly. */
+static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NGCFT_Key *key,
+                                       uint64_t now)
+{
+    const uint8_t *data = packet->data;
+    NGCFT_Reply reply = { 0, NGCFT_END_REASON_STOPPED };
+
+    if (data[0] == NGCFT_PACKET_DATA || data[0] == NGCFT_PACKET_DATA_ACK)
+    {
+        return reply;
+    }
+
+    /* All other packets contain the 4 IDs. */
+    *key = ngcft_make_key(data + 1, data + 33, data + 65, data + 97);
+
+    if (!ngcft_sender_is_ok(packet, key))
+    {
+        return reply;
+    }
+
+    NGCFT_Transfer *t = ngcft_find_key(ft, key);
+
+    switch (data[0])
+    {
+        case NGCFT_PACKET_END:
+        {
+            if (t != NULL)
+            {
+                bool from_sender = !t->i_am_sender;
+                ngcft_finish_transfer(ft, t, ngcft_read_end_reason(data[129], from_sender));
+            }
+
+            /* Also for an unknown transfer: then our last END_ACK was lost. */
+            reply.packet_id = NGCFT_PACKET_END_ACK;
+            break;
+        }
+
+        case NGCFT_PACKET_END_ACK:
+        {
+            if (t != NULL && t->state == NGCFT_STATE_ENDED)
+            {
+                ngcft_finish_transfer(ft, t, t->end_reason);
+            }
+
+            break;
+        }
+
+        default:
+        {
+            break;
+        }
+    }
+
+    (void)now;
+    return reply;
+}
+
+/* ================================================================== */
 /* 7. Parts of ngcft_iterate(). Call all these functions WITHOUT the    */
 /*    lock. They take the lock themselves when they need it.            */
 /* ================================================================== */
@@ -727,6 +913,35 @@ static NGCFT_Transfer *ngcft_lock_transfer(NGCFT *ft, uint64_t number)
     }
 
     return t;
+}
+
+/* Handle all packets that ngcft_feed() has received. */
+static void ngcft_read_inbox(NGCFT *ft, const Tox *tox)
+{
+    pthread_mutex_lock(&ft->lock);
+    NGCFT_Packet *packet = ft->inbox_first;
+    ft->inbox_first = NULL;
+    ft->inbox_last = NULL;
+    ft->inbox_count = 0;
+    pthread_mutex_unlock(&ft->lock);
+
+    while (packet != NULL)
+    {
+        NGCFT_Key key;
+        pthread_mutex_lock(&ft->lock);
+        NGCFT_Reply reply = ngcft_handle_packet(ft, packet, &key, ngcft_clock_ms());
+        pthread_mutex_unlock(&ft->lock);
+
+        if (reply.packet_id != 0)
+        {
+            bool i_am_sender = ngcft_same_id(packet->own_key, key.sender_key);
+            ngcft_send_header(tox, &key, i_am_sender, reply.packet_id, (uint8_t)reply.reason);
+        }
+
+        NGCFT_Packet *next = packet->next;
+        free(packet);
+        packet = next;
+    }
 }
 
 /* Look at the time and at the peer, and change the state if needed. Returns
@@ -993,6 +1208,13 @@ void ngcft_kill(NGCFT *ft)
         ngcft_remove_transfer(ft, ft->transfers);
     }
 
+    while (ft->inbox_first != NULL)
+    {
+        NGCFT_Packet *next = ft->inbox_first->next;
+        free(ft->inbox_first);
+        ft->inbox_first = next;
+    }
+
     pthread_mutex_destroy(&ft->lock);
     free(ft);
 }
@@ -1197,6 +1419,8 @@ void ngcft_iterate(NGCFT *ft, Tox *tox)
     ft->last_iterate_time = now;
     pthread_mutex_unlock(&ft->lock);   /* but we stay in ft->users */
 
+    ngcft_read_inbox(ft, tox);
+
     /* Walk through the list by number. It can change while we are here. */
     uint64_t number = 0;
 
@@ -1224,5 +1448,70 @@ void ngcft_iterate(NGCFT *ft, Tox *tox)
     }
 
     ft->is_iterating = false;
+    ngcft_leave(ft);
+}
+
+void ngcft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id, const uint8_t *data,
+                size_t length, void *user_data)
+{
+    NGCFT *ft = (NGCFT *)user_data;
+
+    if (tox == NULL || data == NULL || length == 0)
+    {
+        return;
+    }
+
+    if (!ngcft_length_is_ok(data[0], length))
+    {
+        return;   /* not a packet of ngcft, or a broken one */
+    }
+
+    NGCFT_Packet *packet = (NGCFT_Packet *)calloc(1, sizeof(NGCFT_Packet));
+
+    if (packet == NULL)
+    {
+        return;   /* no memory. All packets are repeated by the peer. */
+    }
+
+    packet->length = length;
+    memcpy(packet->data, data, length);
+
+    if (!ngcft_enter(ft))
+    {
+        free(packet);
+        return;
+    }
+
+    pthread_mutex_unlock(&ft->lock);   /* but we stay in ft->users */
+
+    /* Ask now who sent this packet. Later the numbers can belong to others. */
+    Tox_Err_Group_State_Queries group_error;
+    Tox_Err_Group_Peer_Query peer_error;
+    Tox_Err_Group_Self_Query self_error;
+    bool is_known =
+        tox_group_get_chat_id(tox, group_number, packet->group_id, &group_error)
+        && tox_group_peer_get_public_key(tox, group_number, peer_id, packet->peer_key, &peer_error)
+        && tox_group_self_get_public_key(tox, group_number, packet->own_key, &self_error);
+
+    pthread_mutex_lock(&ft->lock);
+
+    if (!is_known || ft->inbox_count >= NGCFT_MAX_INBOX)
+    {
+        ngcft_leave(ft);
+        free(packet);
+        return;
+    }
+
+    if (ft->inbox_last != NULL)
+    {
+        ft->inbox_last->next = packet;
+    }
+    else
+    {
+        ft->inbox_first = packet;
+    }
+
+    ft->inbox_last = packet;
+    ft->inbox_count++;
     ngcft_leave(ft);
 }
