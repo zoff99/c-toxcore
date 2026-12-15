@@ -85,11 +85,11 @@ tox_iterate(tox, app);
 
 ```c
 /* pull model: ask a peer for a file; they get on_recv_request */
-ngcft_request(ft, tox, group_number, peer_id, kind, file_id, id_len);
+ngcft_request(ft, tox, group_number, peer_id, kind, file_id, 32);
 
 /* push model: offer a file; they get on_recv_init, data flows on accept */
 uint8_t tf;
-ngcft_start(ft, tox, group_number, peer_id, kind, file_id, id_len, size, &tf);
+ngcft_start(ft, tox, group_number, peer_id, kind, file_id, 32, size, &tf);
 
 /* cancel either direction at any time */
 ngcft_stop(ft, tox, group_number, peer_id, tf, app_reason_byte);
@@ -181,8 +181,8 @@ First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0xB1 are new):
 
 | id | packet | payload | channel |
 |---|---|---|---|
-| 0x88 | REQUEST | kind u32 + file_id | lossless |
-| 0x89 | INIT | kind u32 + size u64 + tf u8 + file_id | lossless |
+| 0x88 | REQUEST | kind u32 + file_id (32 bytes) | lossless |
+| 0x89 | INIT | kind u32 + size u64 + tf u8 + file_id (32 bytes) | lossless |
 | 0x8A | INIT_ACK | tf u8 | lossless |
 | 0x8B | DATA | tf u8 + seq u16 + <=496 bytes | lossy |
 | 0x8C | DATA_ACK | tf u8 + up to 3 seq u16 | lossy |

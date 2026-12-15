@@ -263,11 +263,9 @@ static bool test_invalid_args(void)
                    "start with NULL tox must fail");
     T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, NULL, 32, 100, &tf),
                    "start with NULL file_id must fail");
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 65, 100, &tf),
-                   "start with oversized file_id must fail");
-    /* An empty file_id and a NULL out_transfer_id are both allowed. */
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 100, &tf),
-                  "start with empty file_id is accepted");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 100, &tf),
+                   "start with empty file_id must fail");
+    /* A NULL out_transfer_id is allowed. */
     T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100, NULL),
                   "start with NULL out_transfer_id is accepted");
 

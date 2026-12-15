@@ -129,8 +129,7 @@ typedef struct ngcft_send_transfer
     uint8_t transfer_id;
     uint32_t generation;      /* guards against transfer_id reuse */
     uint32_t file_kind;
-    uint8_t file_id[NGCFT_MAX_FILE_ID];
-    size_t file_id_size;
+    uint8_t file_id[NGCFT_FILE_ID_SIZE];
     uint64_t file_size;
     uint64_t pulled_bytes;    /* bytes already requested from the app */
     ngcft_send_state state;
@@ -166,8 +165,7 @@ typedef struct ngcft_recv_transfer
     uint8_t transfer_id;
     uint32_t generation;
     uint32_t file_kind;
-    uint8_t file_id[NGCFT_MAX_FILE_ID];
-    size_t file_id_size;
+    uint8_t file_id[NGCFT_FILE_ID_SIZE];
     uint64_t file_size;
     uint64_t received_bytes;  /* bytes already delivered to the app */
     ngcft_recv_state state;
@@ -230,8 +228,7 @@ typedef struct ngcft_event
     size_t data_size;
     NGCFT_End_Reason reason;
     uint8_t packet_id;      /* NGCFT_EV_CUSTOM_PACKET */
-    uint8_t file_id[NGCFT_MAX_FILE_ID];
-    size_t file_id_size;
+    uint8_t file_id[NGCFT_FILE_ID_SIZE];
     uint8_t data[NGCFT_MAX_PACKET];
 } ngcft_event;
 
@@ -451,27 +448,22 @@ static bool ngcft_send_raw(Tox *tox, uint32_t group_number, uint32_t peer_id,
 }
 
 static void ngcft_send_request_pkt(Tox *tox, uint32_t g, uint32_t p,
-                             uint32_t kind, const uint8_t *id, size_t id_size)
+                             uint32_t kind, const uint8_t *id)
 {
-    uint8_t buf[1 + 4 + NGCFT_MAX_FILE_ID];
+    uint8_t buf[1 + 4 + NGCFT_FILE_ID_SIZE];
     size_t len = 0;
     buf[len++] = NGCFT_PKT_REQUEST;
     ngcft_put_u32(buf + len, kind);
     len += 4;
-
-    if (id_size > 0)
-    {
-        memcpy(buf + len, id, id_size);
-    }
-
-    len += id_size;
+    memcpy(buf + len, id, NGCFT_FILE_ID_SIZE);
+    len += NGCFT_FILE_ID_SIZE;
     ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
 static void ngcft_send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
                           const ngcft_send_transfer *t)
 {
-    uint8_t buf[1 + 4 + 8 + 1 + NGCFT_MAX_FILE_ID];
+    uint8_t buf[1 + 4 + 8 + 1 + NGCFT_FILE_ID_SIZE];
     size_t len = 0;
     buf[len++] = NGCFT_PKT_INIT;
     ngcft_put_u32(buf + len, t->file_kind);
@@ -479,8 +471,8 @@ static void ngcft_send_init_pkt(Tox *tox, uint32_t g, uint32_t p,
     ngcft_put_u64(buf + len, t->file_size);
     len += 8;
     buf[len++] = t->transfer_id;
-    memcpy(buf + len, t->file_id, t->file_id_size);
-    len += t->file_id_size;
+    memcpy(buf + len, t->file_id, NGCFT_FILE_ID_SIZE);
+    len += NGCFT_FILE_ID_SIZE;
     ngcft_send_raw(tox, g, p, true, buf, len);   /* control: lossless */
 }
 
@@ -789,11 +781,10 @@ static void ngcft_handle_request(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
 
     uint32_t kind = ngcft_get_u32(data + pos);
     pos += 4;
-    size_t id_size = len - pos;
 
-    if (id_size > NGCFT_MAX_FILE_ID)
+    if (len - pos != NGCFT_FILE_ID_SIZE)
     {
-        NGCFT_LOG("request: file_id too big, dropped\n");
+        NGCFT_LOG("request: file_id is not 32 bytes, dropped\n");
         return;
     }
 
@@ -817,8 +808,7 @@ static void ngcft_handle_request(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->group_number = g;
     ev->peer_id = p;
     ev->file_kind = kind;
-    ev->file_id_size = id_size;
-    memcpy(ev->file_id, data + pos, id_size);
+    memcpy(ev->file_id, data + pos, NGCFT_FILE_ID_SIZE);
     ngcft_enqueue_event(ft, ev);
 }
 
@@ -850,11 +840,10 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
 
     uint8_t tf = data[pos];
     pos += 1;
-    size_t id_size = len - pos;
 
-    if (id_size > NGCFT_MAX_FILE_ID)
+    if (len - pos != NGCFT_FILE_ID_SIZE)
     {
-        NGCFT_LOG("init: file_id too big, dropped\n");
+        NGCFT_LOG("init: file_id is not 32 bytes, dropped\n");
         return;
     }
 
@@ -914,8 +903,7 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     t->transfer_id = tf;
     t->generation = ft->next_generation++;
     t->file_kind = kind;
-    t->file_id_size = id_size;
-    memcpy(t->file_id, data + pos, id_size);
+    memcpy(t->file_id, data + pos, NGCFT_FILE_ID_SIZE);
     t->file_size = size;
     t->state = NGCFT_RECV_PENDING_ACCEPT;
     t->last_activity = ft->now;
@@ -940,8 +928,7 @@ static void ngcft_handle_init(NGCFT *ft, Tox *tox, uint32_t g, uint32_t p,
     ev->transfer_id = tf;
     ev->generation = t->generation;
     ev->offset = size;   /* file_size travels in the offset field */
-    ev->file_id_size = id_size;
-    memcpy(ev->file_id, data + pos, id_size);
+    memcpy(ev->file_id, data + pos, NGCFT_FILE_ID_SIZE);
     ngcft_enqueue_event(ft, ev);
 }
 
@@ -1736,7 +1723,7 @@ static void ngcft_fire_event(NGCFT *ft, ngcft_event *ev)
             {
                 ev->cb.recv_request(ev->tox, ev->group_number, ev->peer_id,
                                     ev->file_kind, ev->file_id,
-                                    ev->file_id_size, ev->user_data);
+                                    NGCFT_FILE_ID_SIZE, ev->user_data);
             }
 
             break;
@@ -1750,7 +1737,7 @@ static void ngcft_fire_event(NGCFT *ft, ngcft_event *ev)
             {
                 accept = ev->cb.recv_init(ev->tox, ev->group_number,
                                           ev->peer_id, ev->file_kind,
-                                          ev->file_id, ev->file_id_size,
+                                          ev->file_id, NGCFT_FILE_ID_SIZE,
                                           ev->transfer_id, ev->offset,
                                           ev->user_data);
             }
@@ -2024,8 +2011,7 @@ bool ngcft_request(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     pthread_mutex_lock(&ft->lock);
     bool ok = false;
 
-    if (tox != NULL && file_id_size <= NGCFT_MAX_FILE_ID
-        && (file_id != NULL || file_id_size == 0))
+    if (tox != NULL && file_id != NULL && file_id_size == NGCFT_FILE_ID_SIZE)
     {
         /* same peer check as ngcft_start: a request to an unknown or
          * offline peer (e.g. a deleted group) must fail, not vanish */
@@ -2035,8 +2021,7 @@ bool ngcft_request(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
 
         if (qerr == TOX_ERR_GROUP_PEER_QUERY_OK && conn != TOX_CONNECTION_NONE)
         {
-            ngcft_send_request_pkt(tox, group_number, peer_id, file_kind,
-                             file_id, file_id_size);
+            ngcft_send_request_pkt(tox, group_number, peer_id, file_kind, file_id);
             ok = true;
         }
         else
@@ -2063,8 +2048,7 @@ bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     pthread_mutex_lock(&ft->lock);
     bool ok = false;
 
-    if (tox == NULL || file_id_size > NGCFT_MAX_FILE_ID
-        || (file_id == NULL && file_id_size > 0)
+    if (tox == NULL || file_id == NULL || file_id_size != NGCFT_FILE_ID_SIZE
         || file_size == 0 || file_size > NGCFT_MAX_FILE_SIZE)
     {
         pthread_mutex_unlock(&ft->lock);
@@ -2101,13 +2085,7 @@ bool ngcft_start(NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
                 t->transfer_id = tf;
                 t->generation = ft->next_generation++;
                 t->file_kind = file_kind;
-                t->file_id_size = file_id_size;
-
-                if (file_id_size > 0)
-                {
-                    memcpy(t->file_id, file_id, file_id_size);
-                }
-
+                memcpy(t->file_id, file_id, NGCFT_FILE_ID_SIZE);
                 t->file_size = file_size;
                 t->state = NGCFT_SEND_INIT_SENT;
                 t->inits_sent = 1;

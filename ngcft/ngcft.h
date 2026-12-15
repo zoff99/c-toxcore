@@ -79,8 +79,9 @@ extern "C" {
  * the classic Tox lossy packet limit (and the fork's larger one too). */
 #define NGCFT_CHUNK_SIZE 496
 
-/* Maximum size of a file_id in bytes (a 32 byte hash fits easily). */
-#define NGCFT_MAX_FILE_ID 64
+/* A file_id is always exactly this many bytes (like TOX_FILE_ID_LENGTH).
+ * ngcft_request() and ngcft_start() return false for any other size. */
+#define NGCFT_FILE_ID_SIZE 32
 
 /* Maximum chunks in flight per transfer (send window cap). */
 #define NGCFT_MAX_WINDOW 32

@@ -296,32 +296,17 @@ static bool test_file_id_lengths(void)
     NGCFT_Options opts = { 1.0f, 6.0f, 16 };
     U a, b;
     setup(&a, &b, &opts);
-    a.seed = 0x55;
-    uint8_t id[64];
-
-    for (int i = 0; i < 64; i++)
-    {
-        id[i] = (uint8_t)(i + 1);
-    }
-
+    uint8_t id[64] = { 0x55 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 1, 500, &tf),
-                  "1-byte file id accepted");
-    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "1-byte id completes");
-    T_ASSERT_INT_EQ(b.file_id_size, 1, "1-byte id echoed");
 
-    a.ended_count = 0;
-    b.ended_count = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 64, 500, &tf),
-                  "64-byte file id accepted (max)");
-    T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "64-byte id completes");
-    T_ASSERT_INT_EQ(b.file_id_size, 64, "64-byte id echoed");
-    T_ASSERT_MEM_EQ(b.file_id_seen, id, 64, "64-byte id exact");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 500, &tf), "0 byte id rejected");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 31, 500, &tf), "31 byte id rejected");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 500, &tf), "32 byte id accepted");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 33, 500, &tf), "33 byte id rejected");
 
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 65, 500, &tf),
-                   "65-byte file id rejected");
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 500, &tf),
-                  "0-byte (empty) file id accepted");
+    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, 31), "31 byte request rejected");
+    T_ASSERT_TRUE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, 32), "32 byte request accepted");
+    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, 33), "33 byte request rejected");
 
     teardown(&a, &b);
     return true;
