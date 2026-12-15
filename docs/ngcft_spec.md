@@ -18,14 +18,14 @@ This page is all you need to write a compatible client.
      |<------------- INIT_ACK position 0 ------------|  "yes, start at byte 0"
      |                                               |  (or END: "no")
      |-------------- DATA position 0 --------------->|
-     |-------------- DATA position 1224 ------------>|
+     |-------------- DATA position 1336 ------------>|
      |<------------- DATA_ACK -----------------------|
      |                                               |
      |      X  one side leaves, and comes back  X    |
      |                                               |
      |-------------- RESUME ------------------------>|  "do you still know this transfer?"
-     |<------------- INIT_ACK position 2448 ---------|  "go on at byte 2448"
-     |-------------- DATA position 2448 ------------>|
+     |<------------- INIT_ACK position 2672 ---------|  "go on at byte 2672"
+     |-------------- DATA position 2672 ------------>|
      |                     ...                       |
      |<------------- END(COMPLETE) ------------------|  "I have all bytes"
      |-------------- END_ACK ----------------------->|  "ok, I know"
@@ -36,7 +36,8 @@ This page is all you need to write a compatible client.
 ## 1. The transfer key
 
 There are **no transfer numbers**. A transfer is identified by these 4 values, 128
-bytes together. Every packet contains them, and both sides store them:
+bytes together. Both sides store them, and they are in every packet. Only DATA and DATA_ACK
+contain a short fingerprint of them instead.
 
 ```text
  +----------------------+----------------------+----------------------+----------------------+
@@ -83,6 +84,35 @@ Rules for the app:
 
 ngcft cannot notice if the app breaks these rules, and the other side could get a wrong file.
 
+### The fingerprint
+
+DATA and DATA_ACK are sent very often, so the 128 bytes would be a lot of overhead. These two
+packets contain a **fingerprint** of 16 bytes instead:
+
+```text
+ 128 bytes: group_id | sender_key | receiver_key | file_id      (always in this order)
+                |
+                v
+        SHA-256, with tox_hash()  ---->  32 bytes  ---->  use only the first 16 bytes
+```
+
+* If a single bit in one of the 4 IDs is different, the fingerprint is different.
+* Both sides calculate it themselves, once for each transfer, and keep it in memory.
+* It is a hash of the 128 bytes, **not** of the file. That costs almost no CPU.
+
+**The fingerprint alone is not enough.** Other members of the group could calculate it too. So
+the receiver of a DATA or DATA_ACK packet must **always do both checks**:
+
+| check | it stops |
+|---|---|
+| the group, the peer and your own key, as **Tox** reports them, are the ones in the stored transfer key | wrong group, wrong peer, forged packets |
+| the **fingerprint** is the one of the stored transfer key | wrong file, and packets that were sent to the wrong place |
+
+`find_data_transfer()` in section 8 does both in one function, so nobody can forget one.
+
+**The app never sees the fingerprint.** ngcft calculates it, sends it and checks it. The app
+only gives full IDs to ngcft, and only gets full IDs back.
+
 ## 2. Basics
 
 * Send every packet with `tox_group_send_custom_private_packet()`.
@@ -93,38 +123,39 @@ ngcft cannot notice if the app breaks these rules, and the other side could get 
 * `u8`, `u32`, `u64` are unsigned numbers of 1, 4, 8 bytes.
 * *Lossless* packets arrive, in order, while the connection lasts. *Lossy* packets can
   get lost, arrive twice or in the wrong order.
-* `position` is always a **byte position in the file**. It is a multiple of 1224, or it
+* `position` is always a **byte position in the file**. It is a multiple of 1336, or it
   is the file size.
 
 | constant | value | meaning |
 |---|---|---|
 | `HEADER_SIZE` | 129 | packet id + transfer key |
-| `CHUNK_SIZE` | 1224 | file bytes in one DATA packet |
+| `DATA_HEADER_SIZE` | 17 | packet id + fingerprint, only in DATA and DATA_ACK |
+| `CHUNK_SIZE` | 1336 | file bytes in one DATA packet |
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
 | `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END(NOT_WANTED). |
 | `TIME_LIMIT` | 5 minutes | no progress for this time: the transfer ends |
 | `KEEP_ENDED` | 6 minutes | how long you remember an ended transfer at most |
 
-Why 1224:
+Why 1336:
 
 ```text
    1372   MAX_GC_PACKET_CHUNK_SIZE, the biggest lossy packet Tox can send
- -  129   packet id and transfer key
+ -   17   packet id and fingerprint
  -    8   position
  -   11   safety
- = 1224   file bytes
+ = 1336   file bytes
 ```
 
 ## 3. All packets
 
-| id | name | sent by | channel | total bytes | after the 129 byte header |
+| id | name | sent by | channel | total bytes | after the header |
 |---|---|---|---|---|---|
 | `0xC0` | REQUEST | receiver | lossless | 129 | nothing |
 | `0xC1` | INIT | sender | lossless | 396 | `kind` u32, `file_size` u64, `filename` 255 |
 | `0xC2` | INIT_ACK | receiver | lossless | 137 | `position` u64 |
-| `0xC3` | DATA | sender | **lossy** | 138 to 1361 | `position` u64, 1 to 1224 file bytes |
-| `0xC4` | DATA_ACK | receiver | **lossy** | 141 | `position` u64, `chunk_bits` u32 |
+| `0xC3` | DATA | sender | **lossy** | 26 to 1361 | `position` u64, 1 to 1336 file bytes |
+| `0xC4` | DATA_ACK | receiver | **lossy** | 29 | `position` u64, `chunk_bits` u32 |
 | `0xC5` | END_ACK | both | lossless | 129 | nothing |
 | `0xC6` | END | both | lossless | 130 | `reason` u8 |
 | `0xC7` | RESUME | both | lossless | 129 | nothing |
@@ -136,7 +167,7 @@ with END_ACK. `END(TIMEOUT)` in this text means: an END packet with `reason` =
 `kind` is the type of file, for example 0 = file, 1 = avatar. It is only a hint for the
 app. It never identifies a transfer.
 
-### The header (all packets)
+### The header
 
 ```text
  byte  0      1                33                65                97               129
@@ -145,7 +176,14 @@ app. It never identifies a transfer.
       +------+----------------+-----------------+-----------------+----------------+
 ```
 
-REQUEST, END_ACK and RESUME are only this header.
+REQUEST, END_ACK and RESUME are only this header. DATA and DATA_ACK have a shorter one:
+
+```text
+ byte  0      1                  17
+      +------+------------------+
+      |  id  | fingerprint (16) | ...
+      +------+------------------+
+```
 
 ### What follows after the header
 
@@ -162,19 +200,19 @@ The example is a file of 5000 bytes with the name `cat.jpg`.
              +-------------------------+
              | position (u64)          |   "I have all bytes before this position"
              +-------------------------+
- hex           90 09 00 00 00 00 00 00     start at byte 2448
+ hex           70 0A 00 00 00 00 00 00     start at byte 2672
 
- DATA         129                       137
+ DATA         17                        25
              +-------------------------+-------------------------------+
-             | position (u64)          | file bytes (1..1224)          |
+             | position (u64)          | file bytes (1..1336)          |
              +-------------------------+-------------------------------+
- hex           90 09 00 00 00 00 00 00   ... 1224 bytes, file bytes 2448 to 3671
+ hex           70 0A 00 00 00 00 00 00   ... 1336 bytes, file bytes 2672 to 4007
 
- DATA_ACK     129                       137              141
+ DATA_ACK     17                        25               29
              +-------------------------+----------------+
              | position (u64)          | chunk_bits(u32)|
              +-------------------------+----------------+
- hex           90 09 00 00 00 00 00 00   02 00 00 00      see below
+ hex           38 05 00 00 00 00 00 00   02 00 00 00      see below
 
  END          129      130
              +--------+
@@ -186,24 +224,24 @@ How a file is cut into chunks:
 
 ```text
  file (5000 bytes)
- +---------------+---------------+---------------+---------------+-----+
- | 0..1223       | 1224..2447    | 2448..3671    | 3672..4895    | ... | 4896..4999
- +---------------+---------------+---------------+---------------+-----+
-   position 0      1224            2448            3672            4896
+ +---------------+---------------+---------------+-----------+
+ | 0..1335       | 1336..2671    | 2672..4007    | 4008..4999|
+ +---------------+---------------+---------------+-----------+
+   position 0      1336            2672            4008
 
- size of a chunk = 1224, only the last one can be smaller (here 104)
+ size of a chunk = 1336, only the last one can be smaller (here 992)
 ```
 
 How to read a DATA_ACK. `position` says: I have **everything before** it. Bit `i` of
-`chunk_bits` says: I **also** have the chunk at `position + i * 1224`:
+`chunk_bits` says: I **also** have the chunk at `position + i * 1336`:
 
 ```text
- position = 2448, chunk_bits = 2 (binary ...0010)
+ position = 1336, chunk_bits = 2 (binary ...010)
 
- chunk at   0     1224   2448   3672   4896
-           have   have   LOST   have   not here yet
-                         bit 0  bit 1  bit 2
-                           0      1      0
+ chunk at   0      1336   2672   4008
+           have    LOST   have   not here yet
+                   bit 0  bit 1  bit 2
+                     0      1      0
 ```
 
 Every DATA_ACK tells the whole situation, so it does not matter if some get lost. Bit 0
@@ -279,6 +317,10 @@ Do these checks first, in this order. If one fails, **ignore the packet**:
        RESUME, INIT_ACK               answer with END(UNKNOWN_TRANSFER)
        END                            answer with END_ACK
        DATA, DATA_ACK, END_ACK        ignore
+
+ DATA and DATA_ACK do not contain the transfer key. Look for a transfer in your memory for
+ which the checks 2, 3 and 4 are true, AND which has the fingerprint of the packet.
+ There is none?  -> ignore the packet
 ```
 
 Check 3 makes it impossible for another group member to disturb a transfer: Tox has
@@ -287,7 +329,7 @@ already proven which peer sent the packet, and it must be one of the two in the 
 Other things to check:
 
 * INIT_ACK and DATA_ACK: `position` is not bigger than `file_size`, and it is a multiple
-  of 1224 or equal to `file_size`. If not, ignore the packet.
+  of 1336 or equal to `file_size`. If not, ignore the packet.
 * The other side picked the **filename**. Before you save a file with it, remove
   `/`, `\`, `..` and control characters (bytes below 32, and 127).
 
@@ -367,7 +409,7 @@ than `next`, ignore it. Otherwise:
 
      while next < file_size
        and number of un-acked chunks < window
-       and next - acked < 32 * 1224:
+       and next - acked < 32 * 1336:
          send the chunk at next, add it to the list, next = next + size of the chunk
 ```
 
@@ -436,10 +478,10 @@ END(FILE_CHANGED).
 
 ```text
  not RECEIVING                            -> ignore
- position is not a multiple of 1224       -> ignore
+ position is not a multiple of 1336       -> ignore
  position >= file_size                    -> ignore
- size is not min(1224, file_size - position)  -> ignore
- position >= my position + 32 * 1224      -> ignore
+ size is not min(1336, file_size - position)  -> ignore
+ position >= my position + 32 * 1336      -> ignore
 
  position >= my position, and not there yet?
      keep the chunk
@@ -453,7 +495,7 @@ END(FILE_CHANGED).
      end with END(COMPLETE)
 ```
 
-You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`.
+You need at most 32 buffers: the chunk goes into buffer `(position / 1336) % 32`.
 
 * **Empty file** (`file_size` = 0): after "app: yes" end it with END(COMPLETE) at once, no DATA comes.
 * **You already have this file?** If the app knows this `file_id`, it can say yes and end it
@@ -645,6 +687,20 @@ static void read_header(const uint8_t *data, Transfer_Key *key)
     memcpy(key->file_id, data + 97, 32);
 }
 
+/* The first 16 bytes of the SHA-256 of all 4 IDs. Only for use inside of ngcft. */
+static void make_fingerprint(const Transfer_Key *key, uint8_t *fingerprint)
+{
+    uint8_t ids[128];
+    memcpy(ids, key->group_id, 32);
+    memcpy(ids + 32, key->sender_key, 32);
+    memcpy(ids + 64, key->receiver_key, 32);
+    memcpy(ids + 96, key->file_id, 32);
+
+    uint8_t hash[TOX_HASH_LENGTH];
+    tox_hash(hash, ids, sizeof(ids));
+    memcpy(fingerprint, hash, 16);
+}
+
 /* Write the lowest "count" bytes of v. Use count 4 for u32, 8 for u64. */
 static void put_number(uint8_t *p, uint64_t v, int count)
 {
@@ -693,12 +749,12 @@ static bool length_is_ok(uint8_t packet_id, size_t length)
 
         case 0xC3:                  /* DATA */
         {
-            return length >= 138 && length <= 1361;
+            return length >= 26 && length <= 1361;
         }
 
         case 0xC4:                  /* DATA_ACK */
         {
-            return length == 141;
+            return length == 29;
         }
 
         case 0xC6:                  /* END */
@@ -770,6 +826,45 @@ static bool key_is_ok(uint8_t packet_id, const Transfer_Key *key, const uint8_t 
     }
 
     return from_receiver;
+}
+```
+
+Test your `make_fingerprint()`: if `group_id` is 32 times `01`, `sender_key` 32 times `02`,
+`receiver_key` 32 times `03` and `file_id` 32 times `04`, the fingerprint is
+`FE FE 0B 60 76 0D 09 AD 6B C1 AD D6 3E DF B2 7B`.
+
+Find the transfer for a DATA or DATA_ACK packet. This is the place where **both checks** are
+done. Never look for the fingerprint alone:
+
+```c
+typedef struct Transfer
+{
+    Transfer_Key key;           /* the full IDs */
+    uint8_t fingerprint[16];    /* calculated once, when the transfer starts */
+    struct Transfer *next;
+    /* ... position, state, buffers and so on ... */
+} Transfer;
+
+/* Returns NULL if the packet does not belong to any transfer: ignore it then. */
+static Transfer *find_data_transfer(Transfer *first, const uint8_t *packet,
+                                    const uint8_t *from_group_id, const uint8_t *from_key,
+                                    const uint8_t *own_key)
+{
+    uint8_t packet_id = packet[0];
+    const uint8_t *packet_fingerprint = packet + 1;
+
+    for (Transfer *t = first; t != NULL; t = t->next)
+    {
+        bool ids_ok = key_is_ok(packet_id, &t->key, from_group_id, from_key, own_key);
+        bool fingerprint_ok = memcmp(t->fingerprint, packet_fingerprint, 16) == 0;
+
+        if (ids_ok && fingerprint_ok)
+        {
+            return t;
+        }
+    }
+
+    return NULL;
 }
 ```
 
@@ -921,9 +1016,10 @@ the phone, it can jump.
 | what could go wrong | why it can not happen |
 |---|---|
 | both peers send each other the same file | `sender_key` and `receiver_key` are swapped: two different transfer keys |
-| an old packet arrives late | it names its `file_id` and its position, so the bytes are still right |
+| an old packet arrives late | it names its transfer and its position, so the bytes are still right |
 | a group number or peer id is used by somebody else now | they are never stored or sent |
 | another group member sends packets for your transfer | check 3: the peer is not in the key |
+| a packet is sent to the wrong peer or the wrong group | the Tox check **and** the fingerprint both stop it |
 | the sender restarts and sends other content with the same `file_id` | it must use INIT, and INIT starts at byte 0 |
 | the peer sends more than `file_size` | such a DATA packet is ignored |
 | a transfer never ends | 5 minutes without progress end it |
@@ -944,7 +1040,6 @@ the phone, it can jump.
   connection. Send only 2 or 3 files to one peer at once, and let the others wait in OFFERED.
 * `file_size` can be any u64. Set a limit in your app, and check the free space on your
   disk before you say yes.
-* The transfer key costs 128 bytes in each packet, see section 11.
 * The bigger chunks need a toxcore with `MAX_GC_PACKET_CHUNK_SIZE` 1372. Other versions of
   toxcore can have 500.
 * Version 1 of ngcft used the ids `0x88`, `0x8A` to `0x8C` and `0xB0` to `0xB2`. It cannot
