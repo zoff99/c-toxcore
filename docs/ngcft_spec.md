@@ -134,6 +134,8 @@ only gives full IDs to ngcft, and only gets full IDs back. See section 12.
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
 | `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END(NOT_WANTED). |
+| `PROTOCOL_VERSION` | 2 | the newest version that you speak |
+| `PROTOCOL_VERSION_MIN` | 2 | the oldest version that you speak |
 | `TIME_LIMIT` | 5 minutes | no progress for this time: the transfer ends |
 | `KEEP_ENDED` | 6 minutes | how long you remember an ended transfer at most |
 
@@ -151,14 +153,17 @@ Why 1336:
 
 | id | name | sent by | channel | total bytes | after the header |
 |---|---|---|---|---|---|
-| `0xC0` | REQUEST | receiver | lossless | 129 | nothing |
-| `0xC1` | INIT | sender | lossless | 396 | `kind` u32, `file_size` u64, `filename` 255 |
-| `0xC2` | INIT_ACK | receiver | lossless | 137 | `position` u64 |
+| `0xC0` | REQUEST | receiver | lossless | 130 (*) | `version` u8 |
+| `0xC1` | INIT | sender | lossless | 397 (*) | `version` u8, `kind` u32, `file_size` u64, `filename` 255 |
+| `0xC2` | INIT_ACK | receiver | lossless | 138 (*) | `version` u8, `position` u64 |
 | `0xC3` | DATA | sender | **lossy** | 26 to 1361 | `position` u64, 1 to 1336 file bytes |
 | `0xC4` | DATA_ACK | receiver | **lossy** | 29 | `position` u64, `chunk_bits` u32 |
 | `0xC5` | END_ACK | both | lossless | 129 | nothing |
 | `0xC6` | END | both | lossless | 130 | `reason` u8 |
 | `0xC7` | RESUME | both | lossless | 129 | nothing |
+
+(*) These 3 packets can be longer, if a newer version has added something at the end. Accept up to
+1372 bytes, and ignore the bytes that you do not know. All other packets have exactly this size.
 
 **Every** transfer ends with END, also when it was successful. The other side always answers
 with END_ACK. `END(TIMEOUT)` in this text means: an END packet with `reason` =
@@ -178,7 +183,7 @@ app. It never identifies a transfer.
       +------+----------------+-----------------+-----------------+----------------+
 ```
 
-REQUEST, END_ACK and RESUME are only this header. DATA and DATA_ACK have a shorter one:
+END_ACK and RESUME are only this header. DATA and DATA_ACK have a shorter one:
 
 ```text
  byte  0      1                  17
@@ -192,17 +197,23 @@ REQUEST, END_ACK and RESUME are only this header. DATA and DATA_ACK have a short
 The example is a file of 5000 bytes with the name `cat.jpg`.
 
 ```text
- INIT         129              133                       141                      396
-             +----------------+-------------------------+------------------------+
-             | kind (u32)     | file_size (u64)         | filename (255 bytes)   |
-             +----------------+-------------------------+------------------------+
- hex           00 00 00 00      88 13 00 00 00 00 00 00   63 61 74 2E 6A 70 67 00 ... 00
+ REQUEST      129       130
+             +---------+
+             | version |
+             +---------+
+ hex           02
 
- INIT_ACK     129                       137
-             +-------------------------+
-             | position (u64)          |   "I have all bytes before this position"
-             +-------------------------+
- hex           70 0A 00 00 00 00 00 00     start at byte 2672
+ INIT         129       130              134                       142                  397
+             +---------+----------------+-------------------------+----------------------+
+             | version | kind (u32)     | file_size (u64)         | filename (255 bytes) |
+             +---------+----------------+-------------------------+----------------------+
+ hex           02        00 00 00 00      88 13 00 00 00 00 00 00   63 61 74 2E 6A 70 67 00 ...
+
+ INIT_ACK     129       130                       138
+             +---------+-------------------------+
+             | version | position (u64)          |   "I have all bytes before this position"
+             +---------+-------------------------+
+ hex           02        70 0A 00 00 00 00 00 00     start at byte 2672
 
  DATA         17                        25
              +-------------------------+-------------------------------+
@@ -262,13 +273,58 @@ typedef enum End_Reason
     END_REASON_FILE_CHANGED = 4,       /* not the same file as before (other size or filename) */
     END_REASON_TIMEOUT = 5,            /* no progress for 5 minutes */
     END_REASON_UNKNOWN_TRANSFER = 6,   /* I do not know it (my client was restarted) */
+    END_REASON_WRONG_VERSION = 7,      /* we have no common protocol version */
 
-    /* 7 to 127 are reserved: treat them like END_REASON_STOPPED */
+    /* 8 to 127 are reserved: treat them like END_REASON_STOPPED */
 
     END_REASON_APP_FIRST = 128,        /* 128 to 255 are free for your app */
     END_REASON_APP_LAST = 255
 } End_Reason;
 ```
+
+### The version
+
+Both sides agree on a version once, when the transfer starts:
+
+```text
+ SENDER                                              RECEIVER
+   |--- INIT      "I speak up to version 4" ----------->|   speaks up to version 2
+   |<-- INIT_ACK  "then we use version 2" --------------|   takes the lower one
+   |--- DATA in the format of version 2 --------------->|
+```
+
+| packet | `version` is |
+|---|---|
+| REQUEST, INIT | the **newest** version that you speak (`PROTOCOL_VERSION`) |
+| INIT_ACK | the version that **both** use for this transfer |
+
+```text
+ INIT arrives:      version = the lower one of: version in the packet, PROTOCOL_VERSION
+                    version < PROTOCOL_VERSION_MIN?    -> END(WRONG_VERSION), do not ask the user
+                    otherwise                          -> remember it, put it into every INIT_ACK
+
+ INIT_ACK arrives:  version < PROTOCOL_VERSION_MIN, or
+                    version > PROTOCOL_VERSION?        -> END(WRONG_VERSION)
+                    otherwise                          -> use it for this transfer
+
+ REQUEST arrives:   version < PROTOCOL_VERSION_MIN?    -> END(WRONG_VERSION)
+```
+
+Today there is only version 2. So if both speak it, `version` is always 2. But do these checks
+from the beginning. A client that does not have them can never work together with newer ones.
+
+**Rules for all future versions.** They make sure that old and new clients always understand
+each other well enough to start or to end a transfer:
+
+* The packet id and the transfer key (bytes 0 to 128) never change.
+* A client must speak **every** version from `PROTOCOL_VERSION_MIN` to `PROTOCOL_VERSION`, without
+  a gap.
+* In REQUEST, INIT and INIT_ACK, the version is always byte 129. The fields that exist today stay
+  where they are. New fields are only added at the end.
+* END, END_ACK and RESUME never change.
+* DATA and DATA_ACK can change. They are only sent after both sides have agreed on a version.
+* The app does not see the version. It only gets `END_REASON_WRONG_VERSION`, so it can tell the
+  user that one of the two clients is too old.
 
 ### The filename field
 
@@ -306,7 +362,7 @@ with `_` and continue with the next byte:
 Do these checks first, in this order. If one fails, **ignore the packet**:
 
 ```text
- 1. The length is exactly right for this packet id (see the table in section 3).
+ 1. The length is right for this packet id (see the table in section 3).
  2. group_id is the id of the group in which the packet arrived.
  3. One of sender_key / receiver_key is your own key in this group, and
     the other one is the key of the peer that sent this packet. Ask Tox for both.
@@ -361,7 +417,7 @@ Other things to check:
 go on". It never asks the user. Use INIT only until the first INIT_ACK came, and RESUME
 after that. **INIT always starts at byte 0. Only RESUME continues in the middle.**
 
-**INIT_ACK arrives:** go to SENDING and start at its `position`:
+**INIT_ACK arrives:** check the version (see section 3). Then go to SENDING and start at its `position`:
 `acked` = `next` = `position`, empty the list of un-acked chunks, `window` = 2,
 `rto` = 1000 ms, no `srtt`. Do this in SENDING too. If the position is already `file_size`,
 you have nothing to send: wait for END.
@@ -369,7 +425,7 @@ you have nothing to send: wait for END.
 **RESUME arrives:** go to PAUSED and send RESUME back. The receiver answers with INIT_ACK. In
 OFFERED ignore it.
 
-**REQUEST arrives:**
+**REQUEST arrives:** check the version (see section 3). Then:
 
 | your state | do this |
 |---|---|
@@ -449,7 +505,7 @@ REQUEST.
 **Progress** means that your `position` got bigger. Nothing else counts, also not the "yes" of
 the user. The 5 minutes start when the transfer starts.
 
-**INIT arrives:**
+**INIT arrives:** check the version (see section 3). Then:
 
 | your state | do this |
 |---|---|
@@ -742,20 +798,24 @@ static bool length_is_ok(uint8_t packet_id, size_t length)
     switch (packet_id)
     {
         case 0xC0:                  /* REQUEST */
-        case 0xC5:                  /* END_ACK */
-        case 0xC7:                  /* RESUME */
         {
-            return length == 129;
+            return length >= 130 && length <= 1372;   /* can be longer in newer versions */
         }
 
         case 0xC1:                  /* INIT */
         {
-            return length == 396;
+            return length >= 397 && length <= 1372;   /* can be longer in newer versions */
         }
 
         case 0xC2:                  /* INIT_ACK */
         {
-            return length == 137;
+            return length >= 138 && length <= 1372;   /* can be longer in newer versions */
+        }
+
+        case 0xC5:                  /* END_ACK */
+        case 0xC7:                  /* RESUME */
+        {
+            return length == 129;
         }
 
         case 0xC3:                  /* DATA */
@@ -781,6 +841,37 @@ static bool length_is_ok(uint8_t packet_id, size_t length)
 }
 ```
 
+Agree on a version. The receiver calls `choose_version()` with the version in INIT, the sender
+calls `version_is_ok()` with the version in INIT_ACK:
+
+```c
+#define PROTOCOL_VERSION      2   /* the newest version that I speak */
+#define PROTOCOL_VERSION_MIN  2   /* the oldest version that I speak */
+
+static bool version_is_ok(uint8_t version)
+{
+    return version >= PROTOCOL_VERSION_MIN && version <= PROTOCOL_VERSION;
+}
+
+/* Returns the version for this transfer, or 0 if there is no common version. */
+static uint8_t choose_version(uint8_t peer_version)
+{
+    uint8_t version = PROTOCOL_VERSION;
+
+    if (peer_version < version)
+    {
+        version = peer_version;
+    }
+
+    if (!version_is_ok(version))
+    {
+        return 0;
+    }
+
+    return version;
+}
+```
+
 Send and read the `reason` byte of END. It comes directly after the header, at byte 129:
 
 ```c
@@ -795,7 +886,7 @@ static size_t build_end(uint8_t *out, const Transfer_Key *key, End_Reason reason
 /* "from_sender" is true if the END came from the peer that has the file. */
 static End_Reason read_end_reason(uint8_t reason_byte, bool from_sender)
 {
-    if (reason_byte > END_REASON_UNKNOWN_TRANSFER && reason_byte < END_REASON_APP_FIRST)
+    if (reason_byte > END_REASON_WRONG_VERSION && reason_byte < END_REASON_APP_FIRST)
     {
         return END_REASON_STOPPED;   /* reserved, maybe from a newer version */
     }
@@ -918,7 +1009,7 @@ static bool find_peer(const Tox *tox, const Transfer_Key *key, const uint8_t *ow
 }
 ```
 
-Read the filename field of an INIT packet. `field` is byte 141 of the packet, `name` needs
+Read the filename field of an INIT packet. `field` is byte 142 of the packet, `name` needs
 room for 256 bytes. Returns the length of the name, 0 means no name:
 
 ```c
@@ -1036,6 +1127,7 @@ the phone, it can jump.
 | a transfer never ends | 5 minutes without progress end it |
 | a client restarts and forgets everything | RESUME gets the answer END(UNKNOWN_TRANSFER), or the 5 minutes are over |
 | a stopped or finished transfer starts again | ENDED is kept until END_ACK comes, or until the other side has given up |
+| the two clients have different versions | they agree on one in INIT and INIT_ACK, or end with END(WRONG_VERSION) |
 | a phone sleeps, and nobody notices it | everything is repeated until there is an answer |
 
 ## 10. Limits and other clients
@@ -1205,7 +1297,7 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | meaning | "please send me this file" |
 | direction | receiver to sender |
 | channel | lossless |
-| total size | **129 bytes** |
+| total size | **130 bytes**, or more in newer versions |
 | on the network | 242 bytes (IPv4) |
 | answer | INIT or END |
 
@@ -1216,9 +1308,10 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
 | 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
 | 97 to 128 | 32 | bytes | `file_id` | made by the app |
+| 129 | 1 | u8 | `version` | the newest version that this client speaks |
 
 ```text
- C0 | 01 x32 | 02 x32 | 03 x32 | 04 x32
+ C0 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 02
 ```
 
 ### `0xC1` INIT
@@ -1228,8 +1321,8 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | meaning | "I offer you this file", always from byte 0 |
 | direction | sender to receiver |
 | channel | lossless |
-| total size | **396 bytes** |
-| on the network | 506 bytes (IPv4) |
+| total size | **397 bytes**, or more in newer versions |
+| on the network | 514 bytes (IPv4) |
 | answer | INIT_ACK or END |
 
 | byte | size | type | field | content |
@@ -1239,12 +1332,13 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
 | 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
 | 97 to 128 | 32 | bytes | `file_id` | made by the app |
-| 129 to 132 | 4 | u32 | `kind` | type of file, only a hint for the app |
-| 133 to 140 | 8 | u64 | `file_size` | size of the file in bytes, can be 0 |
-| 141 to 395 | 255 | bytes | `filename` | UTF-8, filled up with `00`. A name of 255 bytes has no `00` at the end. |
+| 129 | 1 | u8 | `version` | the newest version that this client speaks |
+| 130 to 133 | 4 | u32 | `kind` | type of file, only a hint for the app |
+| 134 to 141 | 8 | u64 | `file_size` | size of the file in bytes, can be 0 |
+| 142 to 396 | 255 | bytes | `filename` | UTF-8, filled up with `00`. A name of 255 bytes has no `00` at the end. |
 
 ```text
- C1 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 00 00 00 00 | 88 13 00 00 00 00 00 00 | 63 61 74 2E 6A 70 67, then 00 x248
+ C1 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 02 | 00 00 00 00 | 88 13 00 00 00 00 00 00 | 63 61 74 2E 6A 70 67, then 00 x248
 ```
 
 ### `0xC2` INIT_ACK
@@ -1254,7 +1348,7 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | meaning | "yes, send from this position" |
 | direction | receiver to sender |
 | channel | lossless |
-| total size | **137 bytes** |
+| total size | **138 bytes**, or more in newer versions |
 | on the network | 250 bytes (IPv4) |
 | answer | DATA |
 
@@ -1265,10 +1359,11 @@ use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 
 | 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
 | 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
 | 97 to 128 | 32 | bytes | `file_id` | made by the app |
-| 129 to 136 | 8 | u64 | `position` | the receiver has all bytes before it. Multiple of 1336, or `file_size` |
+| 129 | 1 | u8 | `version` | the version that both use for this transfer |
+| 130 to 137 | 8 | u64 | `position` | the receiver has all bytes before it. Multiple of 1336, or `file_size` |
 
 ```text
- C2 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 70 0A 00 00 00 00 00 00
+ C2 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 02 | 70 0A 00 00 00 00 00 00
 ```
 
 ### `0xC3` DATA
