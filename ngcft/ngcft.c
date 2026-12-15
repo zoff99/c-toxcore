@@ -65,7 +65,9 @@ static uint64_t ngcft_current_time_monotonic(void)
 /* ================================================================== */
 
 /* Wire packet ids (first byte of every custom packet). 0x88..0x8C are
- * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0xB1 are new here. */
+ * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0xB1 are new here.
+ * Do NOT use 0x8D..0x91, 0xA0 or 0xA6 for new packets: solanaceae_ngc_ft1
+ * already uses them (0x8D = FT1_MESSAGE, 0x8E = FT1_HAVE, ...). */
 #define NGCFT_PKT_REQUEST    0x88
 #define NGCFT_PKT_INIT       0x89
 #define NGCFT_PKT_INIT_ACK   0x8A

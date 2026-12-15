@@ -189,6 +189,9 @@ First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0xB1 are new):
 | 0xB0 | STOP | tf u8 + reason u8 | lossless |
 | 0xB1 | INIT_DENY | tf u8 | lossless |
 
+Do not use 0x8D..0x91, 0xA0 or 0xA6 for new packets: solanaceae_ngc_ft1
+already uses them (0x8D = FT1_MESSAGE, 0x8E = FT1_HAVE, ...).
+
 All integers little-endian. Data rides the **lossy** channel on purpose so
 toxcore's own retransmission doesn't fight our congestion control; reliability
 is built here: seq numbers, bundled acks, RTT-based retransmit, in-order
