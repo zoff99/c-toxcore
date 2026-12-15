@@ -98,6 +98,9 @@ typedef enum NGCFT_State
 {
     /* We are the sender. */
     NGCFT_STATE_OFFERED,      /* sends INIT, waits for INIT_ACK */
+    /* We are the receiver. */
+    NGCFT_STATE_DECIDING,     /* waits for ngcft_answer() */
+    NGCFT_STATE_RECEIVING,    /* gets DATA */
     /* Both. */
     NGCFT_STATE_ENDED,        /* sends END, waits for END_ACK */
     NGCFT_STATE_OVER          /* only waits until the app was told, then it is freed */
@@ -119,8 +122,10 @@ typedef struct NGCFT_Transfer
     uint8_t filename[NGCFT_FILENAME_SIZE + 1];   /* + 1: always a null byte at the end */
     size_t filename_length;
 
+    uint8_t version;                 /* both sides use this version */
     /* What the app knows, and what we still have to tell it. */
     bool app_knows;                  /* the app has heard of this transfer */
+    bool tell_offer;                 /* call on_offer */
     bool tell_ended;                 /* call on_ended */
     bool is_telling_ended;           /* on_ended is running right now */
     NGCFT_End_Reason end_reason;
@@ -131,6 +136,10 @@ typedef struct NGCFT_Transfer
     uint64_t repeat_time;            /* send INIT, REQUEST, RESUME or END again at this time */
     uint64_t repeat_gap;
     bool peer_was_there;
+
+    /* Only for the receiver. */
+    uint64_t position;               /* the app has all bytes before this position */
+    bool send_init_ack;
 } NGCFT_Transfer;
 
 /* A received packet, and who sent it. Tox knows this for sure. */
@@ -290,6 +299,18 @@ static void ngcft_put_number(uint8_t *out, uint64_t number, int count)
     {
         out[i] = (uint8_t)(number >> (8 * i));
     }
+}
+
+static uint64_t ngcft_get_number(const uint8_t *data, int count)
+{
+    uint64_t number = 0;
+
+    for (int i = 0; i < count; i++)
+    {
+        number = number | ((uint64_t)data[i] << (8 * i));
+    }
+
+    return number;
 }
 
 static bool ngcft_same_id(const uint8_t *a, const uint8_t *b)
@@ -494,6 +515,22 @@ static NGCFT_End_Reason ngcft_read_end_reason(uint8_t reason, bool from_sender)
     }
 
     return (NGCFT_End_Reason)reason;
+}
+
+/* The newest version that both sides speak, or 0 if there is none. */
+static uint8_t ngcft_choose_version(uint8_t peer_version)
+{
+    if (peer_version < NGCFT_VERSION_MIN)
+    {
+        return 0;
+    }
+
+    if (peer_version > NGCFT_VERSION)
+    {
+        return NGCFT_VERSION;
+    }
+
+    return peer_version;
 }
 
 /* ================================================================== */
@@ -798,6 +835,15 @@ static bool ngcft_send_init(const Tox *tox, const NGCFT_Transfer *t)
     return ngcft_send(tox, &t->key, t->i_am_sender, true, packet, sizeof(packet));
 }
 
+static bool ngcft_send_init_ack(const Tox *tox, const NGCFT_Transfer *t)
+{
+    uint8_t packet[NGCFT_INIT_ACK_SIZE];
+    ngcft_write_header(packet, NGCFT_PACKET_INIT_ACK, &t->key);
+    packet[129] = t->version;
+    ngcft_put_number(packet + 130, t->position, 8);
+    return ngcft_send(tox, &t->key, t->i_am_sender, true, packet, sizeof(packet));
+}
+
 /* ================================================================== */
 /* 6. Received packets. Call all these functions with the lock.         */
 /* ================================================================== */
@@ -838,6 +884,93 @@ static bool ngcft_sender_is_ok(const NGCFT_Packet *packet, const NGCFT_Key *key)
     }
 }
 
+/* We can not go on with this packet. End the transfer if we have one,
+ * otherwise only tell the peer. */
+static void ngcft_refuse(NGCFT_Transfer *t, NGCFT_End_Reason reason, NGCFT_Reply *reply,
+                         uint64_t now)
+{
+    if (t == NULL)
+    {
+        reply->packet_id = NGCFT_PACKET_END;
+        reply->reason = reason;
+    }
+    else if (t->state == NGCFT_STATE_ENDED)
+    {
+        ngcft_start_repeat(t, now);   /* send END again */
+    }
+    else
+    {
+        ngcft_end_transfer(t, reason, now);
+    }
+}
+
+static void ngcft_handle_init(NGCFT *ft, NGCFT_Transfer *t, const NGCFT_Key *key,
+                              const uint8_t *data, NGCFT_Reply *reply, uint64_t now)
+{
+    uint8_t version = ngcft_choose_version(data[129]);
+    uint32_t kind = (uint32_t)ngcft_get_number(data + 130, 4);
+    uint64_t file_size = ngcft_get_number(data + 134, 8);
+    uint8_t filename[NGCFT_FILENAME_SIZE + 1];
+    size_t filename_length = ngcft_copy_filename(filename, data + 142, NGCFT_FILENAME_SIZE);
+
+    if (version == 0)
+    {
+        ngcft_refuse(t, NGCFT_END_REASON_WRONG_VERSION, reply, now);
+        return;
+    }
+
+    if (t != NULL && t->state == NGCFT_STATE_ENDED)
+    {
+        ngcft_start_repeat(t, now);   /* send END again */
+        return;
+    }
+
+    if (t != NULL && (t->state == NGCFT_STATE_DECIDING || t->state == NGCFT_STATE_RECEIVING))
+    {
+        if (t->file_size != file_size || strcmp((char *)t->filename, (char *)filename) != 0)
+        {
+            ngcft_end_transfer(t, NGCFT_END_REASON_FILE_CHANGED, now);
+            return;
+        }
+
+        t->version = version;
+
+        if (t->state == NGCFT_STATE_RECEIVING)
+        {
+            /* Maybe the client of the sender was restarted, and the file is not
+             * the same any more. So always start again at 0. */
+            t->position = 0;
+            t->send_init_ack = true;
+        }
+
+        return;
+    }
+
+    if (t == NULL)
+    {
+        if (ngcft_count_transfers(ft, key, false) >= NGCFT_MAX_TRANSFERS)
+        {
+            ngcft_refuse(NULL, NGCFT_END_REASON_NOT_WANTED, reply, now);
+            return;
+        }
+
+        t = ngcft_add_transfer(ft, key, false, NGCFT_STATE_DECIDING, now);
+
+        if (t == NULL)
+        {
+            return;   /* no memory. The peer sends INIT again later. */
+        }
+    }
+
+    t->state = NGCFT_STATE_DECIDING;
+    t->version = version;
+    t->kind = kind;
+    t->file_size = file_size;
+    memcpy(t->filename, filename, sizeof(filename));
+    t->filename_length = filename_length;
+    t->tell_offer = true;
+}
+
 /* Returns what must be sent back directly. */
 static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NGCFT_Key *key,
                                        uint64_t now)
@@ -862,6 +995,12 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
 
     switch (data[0])
     {
+        case NGCFT_PACKET_INIT:
+        {
+            ngcft_handle_init(ft, t, key, data, &reply, now);
+            break;
+        }
+
         case NGCFT_PACKET_END:
         {
             if (t != NULL)
@@ -891,7 +1030,6 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
         }
     }
 
-    (void)now;
     return reply;
 }
 
@@ -998,6 +1136,49 @@ static bool ngcft_check_transfer(NGCFT *ft, uint64_t number, NGCFT_Presence pres
     return is_there;
 }
 
+static void ngcft_tell_offer(NGCFT *ft, Tox *tox, uint64_t number)
+{
+    NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    if (t->state != NGCFT_STATE_DECIDING || !t->tell_offer)
+    {
+        pthread_mutex_unlock(&ft->lock);
+        return;
+    }
+
+    t->tell_offer = false;
+    NGCFT_Key key = t->key;
+    uint32_t kind = t->kind;
+    uint64_t file_size = t->file_size;
+    size_t filename_length = t->filename_length;
+    uint8_t filename[NGCFT_FILENAME_SIZE + 1];
+    memcpy(filename, t->filename, sizeof(filename));
+    ngcft_on_offer_cb *callback = ft->on_offer;
+    void *user_data = ft->on_offer_data;
+
+    if (callback == NULL)
+    {
+        ngcft_end_transfer(t, NGCFT_END_REASON_NOT_WANTED, ngcft_clock_ms());
+    }
+    else
+    {
+        t->app_knows = true;
+    }
+
+    pthread_mutex_unlock(&ft->lock);
+
+    if (callback != NULL)
+    {
+        callback(tox, key.group_id, key.sender_key, key.receiver_key, key.file_id,
+                 kind, file_size, filename, filename_length, user_data);
+    }
+}
+
 static void ngcft_tell_ended(NGCFT *ft, Tox *tox, uint64_t number)
 {
     NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
@@ -1055,6 +1236,13 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
     }
 
     bool is_due = false;
+    bool send_init_ack = false;
+
+    if (t->state == NGCFT_STATE_RECEIVING)
+    {
+        send_init_ack = t->send_init_ack;
+        t->send_init_ack = false;
+    }
 
     switch (t->state)
     {
@@ -1074,6 +1262,7 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
     NGCFT_Transfer copy = *t;   /* so we can send without the lock */
     pthread_mutex_unlock(&ft->lock);
 
+    bool init_ack_failed = send_init_ack && !ngcft_send_init_ack(tox, &copy);
     bool repeat_failed = false;
 
     if (is_due)
@@ -1105,7 +1294,7 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
         repeat_failed = !is_sent;
     }
 
-    if (!repeat_failed)
+    if (!repeat_failed && !init_ack_failed)
     {
         return;
     }
@@ -1123,6 +1312,11 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
         t->repeat_time = now;
     }
 
+    if (init_ack_failed)
+    {
+        t->send_init_ack = true;
+    }
+
     pthread_mutex_unlock(&ft->lock);
 }
 
@@ -1135,6 +1329,8 @@ static void ngcft_iterate_transfer(NGCFT *ft, Tox *tox, uint64_t number, const N
     NGCFT_Presence presence =
         ngcft_find_peer(tox, key, i_am_sender, &group_number, &peer_id);
     bool can_send = ngcft_check_transfer(ft, number, presence, we_slept, ngcft_clock_ms());
+
+    ngcft_tell_offer(ft, tox, number);
 
     if (can_send)
     {
@@ -1370,6 +1566,50 @@ bool ngcft_offer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
 
     ngcft_leave(ft);
     return t != NULL;
+}
+
+bool ngcft_answer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
+                  const uint8_t *receiver_key, const uint8_t *file_id, bool accept)
+{
+    if (!ngcft_ids_are_ok(group_id, sender_key, receiver_key, file_id))
+    {
+        return false;
+    }
+
+    if (!ngcft_enter(ft))
+    {
+        return false;
+    }
+
+    NGCFT_Key key = ngcft_make_key(group_id, sender_key, receiver_key, file_id);
+    NGCFT_Transfer *t = ngcft_find_key(ft, &key);
+    uint64_t now = ngcft_clock_ms();
+
+    /* tell_offer: the app does not know this offer yet, so it can not answer it. */
+    if (t == NULL || t->state != NGCFT_STATE_DECIDING || t->tell_offer)
+    {
+        ngcft_leave(ft);
+        return false;
+    }
+
+    if (!accept)
+    {
+        ngcft_end_transfer(t, NGCFT_END_REASON_NOT_WANTED, now);
+    }
+    else if (t->file_size == 0)
+    {
+        ngcft_end_transfer(t, NGCFT_END_REASON_COMPLETE, now);   /* an empty file */
+    }
+    else
+    {
+        t->state = NGCFT_STATE_RECEIVING;
+        t->position = 0;
+        t->send_init_ack = true;
+        ngcft_start_repeat(t, now);
+    }
+
+    ngcft_leave(ft);
+    return true;
 }
 
 bool ngcft_stop(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
