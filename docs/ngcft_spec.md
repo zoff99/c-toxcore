@@ -488,14 +488,15 @@ The transfer is complete only when you get **END(COMPLETE)**.
    got INIT                      want a file: send REQUEST
       |                                     |
       v                                     v
- +----------+  app: yes, send INIT_ACK  +-----------+  got INIT,    +-----------+
- | DECIDING |-------------------+       | REQUESTED |-------------->| RECEIVING |
- +----------+                   |       +-----------+ send INIT_ACK +-----------+
-      | app: no                 |                                         ^  |
-      v                         +-----------------------------------------+  | all bytes
- end with END(NOT_WANTED)                                                    | are here
-                                                                             v
-                                                                 end with END(COMPLETE)
+ +----------+       got INIT            +-----------+
+ | DECIDING |<--------------------------| REQUESTED |
+ +----------+                           +-----------+
+      |  |
+      |  |  app: yes, send INIT_ACK     +-----------+  all bytes are here
+      |  +----------------------------->| RECEIVING |---------------------> end with
+      | app: no                         +-----------+                       END(COMPLETE)
+      v
+ end with END(NOT_WANTED)
  In all states:
    got END                     ---> end, the reason tells why
    the user stops it           ---> end with END(STOPPED)
@@ -517,7 +518,7 @@ the user. The 5 minutes start when the transfer starts.
 |---|---|
 | unknown transfer key | DECIDING, ask the app |
 | DECIDING | ignore it |
-| REQUESTED | the app wanted it: go to RECEIVING, send INIT_ACK (if it is not too big for you) |
+| REQUESTED | DECIDING, ask the app. Now it knows the size and the name, and can still say no. |
 | RECEIVING | **start again at 0**: `position` = 0, empty all buffers, send INIT_ACK with `position` 0 |
 | ENDED | send END again, see section 7 |
 
