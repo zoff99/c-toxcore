@@ -2,8 +2,8 @@
  *
  * ngcft custom test: a normal 1000000 byte transfer runs while BOTH
  * peers inject hostile custom packets into the group: truncated
- * control packets (ids 0x88..0x8E with 0..5 byte bodies) and random
- * full-length packets with unknown ids. The transfer must still
+ * control packets (ids 0x88..0x8C, 0xB0, 0xB1 with 0..5 byte bodies)
+ * and random full-length packets with unknown ids. The transfer must still
  * complete and verify; nothing may crash or leak.
  *
  * Exit code 0 = pass, non-zero = fail. Extensive logging on stdout.
@@ -850,7 +850,7 @@ int main(void)
                              1000000ULL, 7777u, &tf),
                   "FAIL: ngcft_start returned false");
 
-    const uint8_t bad_ids[9] = { 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0xA0, 0xFF };
+    const uint8_t bad_ids[9] = { 0x88, 0x89, 0x8A, 0x8B, 0x8C, 0xB0, 0xB1, 0xA0, 0xFF };
     int garbage_sent = 0;
     int turns = 0;
     uint64_t end = now_ms() + 60000ULL;
