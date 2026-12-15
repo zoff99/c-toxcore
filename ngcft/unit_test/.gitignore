@@ -4,6 +4,6 @@
 #########
 
 !Makefile
-!test_framework.h
+!*.h
 !tox_mocks.c
 !test_*.c

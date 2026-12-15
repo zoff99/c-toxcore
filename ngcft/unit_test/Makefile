@@ -1,6 +1,6 @@
 CC = gcc
-CFLAGS = -I. -I.. -I../../toxcore -Wall -Wextra -g -O1
-LDFLAGS = -lpthread
+CFLAGS = -I. -I.. -I../../toxcore -Wall -Wextra -g -O1 -DNGCFT_TEST_CLOCK
+LDFLAGS = -lsodium -lpthread
 
 NGCFT_SRC = ../ngcft.c
 MOCK_SRC = tox_mocks.c
@@ -45,11 +45,8 @@ build: $(TEST_BINS)
 #
 # Every test is linked with:
 #   - the ngcft engine source
-#   - the shared mock file
-#
-# If a test defines its own mock functions, those override the weak
-# mock functions in tox_mocks.c.
-$(TEST_BINS): %: %.c $(NGCFT_SRC) $(MOCK_SRC) test_framework.h
+#   - the shared mock file (a fake Tox with its own clock)
+$(TEST_BINS): %: %.c $(NGCFT_SRC) $(MOCK_SRC) $(wildcard *.h) ../ngcft.h
 	$(CC) $(CFLAGS) $(SAN_FLAGS) -o $@ $< $(NGCFT_SRC) $(MOCK_SRC) $(LDFLAGS) $(SAN_FLAGS)
 
 run_all_bins:
