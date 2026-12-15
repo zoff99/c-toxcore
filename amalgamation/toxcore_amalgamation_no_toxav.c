@@ -17216,7 +17216,7 @@ void ngcft_feed(
 /* ------------------------------------------------------------------ */
 /* Generic demultiplexer (the old tox_ngc_ext feature).                */
 /* Custom packets whose first byte is NOT one of the file transfer ids */
-/* (0x88..0x8E) are dispatched to a handler you register per byte.     */
+/* (0x88..0x8C, 0xB0, 0xB1) go to a handler you register per byte.     */
 /* The handler gets the payload WITHOUT the leading id byte, fires     */
 /* without the internal lock, and may call any ngcft_* function.      */
 /* ------------------------------------------------------------------ */
@@ -17225,7 +17225,7 @@ typedef void ngcft_packet_cb(
     uint8_t packet_id, const uint8_t *payload, size_t payload_size,
     void *user_data);
 
-/* Returns false for reserved ids (0x00 and 0x88..0x8E) or bad input. */
+/* Returns false for reserved ids (0x00, 0x88..0x8C, 0xB0, 0xB1) or bad input. */
 bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id, ngcft_packet_cb *cb, void *user_data);
 
 #ifdef __cplusplus
@@ -82566,14 +82566,16 @@ static uint64_t ngcft_current_time_monotonic(void)
 /* ================================================================== */
 
 /* Wire packet ids (first byte of every custom packet). 0x88..0x8C are
- * compatible with Green-Sky/tox_ngc_ft1. 0x8D/0x8E are new here. */
+ * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0xB1 are new here.
+ * Do NOT use 0x8D..0x91, 0xA0 or 0xA6 for new packets: solanaceae_ngc_ft1
+ * already uses them (0x8D = FT1_MESSAGE, 0x8E = FT1_HAVE, ...). */
 #define NGCFT_PKT_REQUEST    0x88
 #define NGCFT_PKT_INIT       0x89
 #define NGCFT_PKT_INIT_ACK   0x8A
 #define NGCFT_PKT_DATA       0x8B
 #define NGCFT_PKT_DATA_ACK   0x8C
-#define NGCFT_PKT_STOP       0x8D
-#define NGCFT_PKT_INIT_DENY  0x8E
+#define NGCFT_PKT_STOP       0xB0
+#define NGCFT_PKT_INIT_DENY  0xB1
 
 /* Public Tox custom packet size cap (from tox.h of the fork). */
 #define NGCFT_MAX_PACKET 1373
@@ -84804,7 +84806,13 @@ void ngcft_feed(Tox *tox, uint32_t group_number, uint32_t peer_id,
 bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id,
                                ngcft_packet_cb *cb, void *user_data)
 {
-    if (packet_id == 0x00 || (packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_INIT_DENY))
+    /* ids shared with the original tox_ngc_ft1 (one continuous range) */
+    bool is_ft1_id = packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_DATA_ACK;
+
+    /* ids that only exist in ngcft */
+    bool is_ngcft_id = packet_id == NGCFT_PKT_STOP || packet_id == NGCFT_PKT_INIT_DENY;
+
+    if (packet_id == 0x00 || is_ft1_id || is_ngcft_id)
     {
         return false;   /* reserved for the transfer engine */
     }
