@@ -27,7 +27,7 @@ This page is all you need to write a compatible client.
      |<------------- INIT_ACK position 2448 ---------|  "go on at byte 2448"
      |-------------- DATA position 2448 ------------>|
      |                     ...                       |
-     |<------------- END reason 0 -------------------|  "I have it all, and it is correct"
+     |<------------- END reason 0 -------------------|  "I have all bytes"
      |-------------- END_ACK ----------------------->|  "ok, I know"
 
    Either side can send END at any time to cancel.
@@ -50,17 +50,38 @@ bytes together. Every packet contains them, and both sides store them:
 |---|---|
 | `group_id` | `tox_group_get_chat_id()`, the full group id |
 | `sender_key`, `receiver_key` | one is your own key: `tox_group_self_get_public_key()`, the other is the key of the peer: `tox_group_peer_get_public_key()` |
-| `file_id` | the **SHA-256 hash of the whole file** |
+| `file_id` | 32 bytes that **your app** gives to ngcft. See below. |
 
 * `sender_key` is always the peer that **has the file**, in all packets and in both
   directions. It does not mean "who sent this packet". So both peers store exactly
   the same 128 bytes, and the direction is always clear.
 * Two transfers are the same only if **all 128 bytes** are equal (`memcmp`).
-* The same file has the same `file_id`. Other content has another `file_id`. So bytes
-  of two different files can never end up in one file.
 * **Never store or send** group numbers or peer ids. Tox gives them to somebody else
   later. Look them up from the keys each time, right before you call Tox
   (see section 8).
+
+### The file_id
+
+`file_id` is a unique 32 byte value for a file. The app that uses ngcft (the caller) must make
+it. **ngcft only copies and compares it.** It does not calculate it, and it does not check if
+it fits to the file.
+
+The app can make it in any way it likes. It does not have to read the whole file. For example:
+
+```text
+ 32 random bytes, and remember them together with the file
+ or a hash of: file path + file size + time of the last change
+```
+
+Rules for the app:
+
+* Two different files must never have the same `file_id`.
+* If the content of a file changes, it needs a new `file_id`.
+* Do not change a file while you send it.
+* To send a REQUEST, the receiver must already know the `file_id`, for example from an earlier
+  offer that it did not accept in time.
+
+ngcft cannot notice if the app breaks these rules, and the other side could get a wrong file.
 
 ## 2. Basics
 
@@ -189,11 +210,11 @@ is always 0, because the chunk at `position` is the first one that is missing.
 
 | END `reason` | meaning |
 |---|---|
-| 0 | complete, the hash is correct. Only the receiver may say this. |
+| 0 | complete, I have all bytes. Only the receiver may say this. |
 | 1 | the user stopped it |
 | 2 | the user does not want it |
 | 3 | I do not have this file, or I can not read it any more |
-| 4 | the hash or the file size is wrong |
+| 4 | this is not the same file as before (other size or filename) |
 | 5 | too old, no progress for 5 minutes |
 | 6 | I do not know this transfer (my client was restarted) |
 | 7 to 127 | reserved, treat like 1 |
@@ -284,7 +305,7 @@ Other things to check:
 
 **INIT** means "I offer you a file", and the receiver asks its user. **RESUME** means "let us
 go on". It never asks the user. Use INIT only until the first INIT_ACK came, and RESUME
-after that.
+after that. **INIT always starts at byte 0. Only RESUME continues in the middle.**
 
 **INIT_ACK arrives:** go to SENDING and start at its `position`:
 `acked` = `next` = `position`, empty the list of un-acked chunks, `window` = 2,
@@ -343,8 +364,7 @@ than `next`, ignore it. Otherwise:
 Progress means that `acked` got bigger. For the 5 minute limit it must get bigger than it
 **ever** was. Otherwise a bad peer could start from 0 again and again, forever.
 
-The transfer is complete only when you get **END 0**. A DATA_ACK for the last byte is not
-enough, because the receiver still has to compare the hash.
+The transfer is complete only when you get **END 0**.
 
 ## 6. The receiver
 
@@ -359,13 +379,10 @@ enough, because the receiver still has to compare the hash.
       v                         +-----------------------------------------+  | all bytes
  end with END 2                                                              | are here
                                                                              v
-                                                                     compare the hash
-                                                                      |            |
-                                                                correct            wrong
-                                                                      |            |
-                                                                      v            v
- In all states:                                            end with END 0    delete the bytes,
-   got END                     ---> end                    (complete)        end with END 4
+                                                                     end with END 0
+                                                                       (complete)
+ In all states:
+   got END                     ---> end, the reason tells why
    the user stops it           ---> end with END 1
    5 minutes without progress  ---> end with END 5
 
@@ -386,11 +403,16 @@ the user. The 5 minutes start when the transfer starts.
 | unknown transfer key | DECIDING, ask the app |
 | DECIDING | ignore it |
 | REQUESTED | the app wanted it: go to RECEIVING, send INIT_ACK (if it is not too big for you) |
-| RECEIVING | send INIT_ACK with your `position` |
+| RECEIVING | **start again at 0**: `position` = 0, empty all buffers, send INIT_ACK with `position` 0 |
 | ENDED | send END again, see section 7 |
 
-If you know the transfer but the `file_size` is different, one of you has a broken file:
-end it with END 4.
+Why start again at 0 in RECEIVING? The sender sends INIT only before it got your INIT_ACK. So
+either the transfer has just started, and you lose almost nothing. Or the client of the
+sender was restarted, and you can not be sure that it is still the same content. If you went on in the
+middle, you could get one file made of two.
+
+If you know the transfer but `file_size` or `filename` is different from before, end it with
+END 4.
 
 **RESUME arrives:**
 
@@ -413,23 +435,22 @@ end it with END 4.
  position >= my position, and not there yet?
      keep the chunk
      while the chunk at my position is here:
-         write it into the file, add it to the SHA-256
+         write it into the file
          my position = my position + size of the chunk
 
  send DATA_ACK with my position and the bits
 
  my position == file_size?
-     the SHA-256 is equal to file_id?   yes -> end with END 0
-                                        no  -> delete the bytes, end with END 4
+     end with END 0
 ```
 
 You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`.
 
-* The bytes arrive here in the right order, so you can compute the SHA-256 while you receive.
-  You do not need to read the file again at the end.
-* **Empty file** (`file_size` = 0): after "app: yes" compare the hash at once, no DATA comes.
-* **You already have this file?** The app can compare `file_id` with its files. Then say
-  yes, and end it with END 0 at once. Nothing is sent twice.
+* **Empty file** (`file_size` = 0): after "app: yes" end it with END 0 at once, no DATA comes.
+* **You already have this file?** If the app knows this `file_id`, it can say yes and end it
+  with END 0 at once. Nothing is sent twice.
+* There is no check of the content at the end. Tox encrypts and checks every packet, so the
+  bytes are exactly what the sender has sent.
 
 **Every 10 to 50 ms:**
 
@@ -526,9 +547,7 @@ other side finds out in one of these ways:
 
 Delete unfinished files of the last run when your client starts.
 
-The user can send or request the same file again at any time. This is a new transfer. If
-the receiver still has the old one, it just goes on from there, because `file_id` proves
-that it is the same file.
+The user can send or request the same file again at any time. It starts again at byte 0.
 
 ### Ending a transfer
 
@@ -587,7 +606,7 @@ typedef struct Transfer_Key
     uint8_t group_id[32];
     uint8_t sender_key[32];     /* has the file */
     uint8_t receiver_key[32];   /* gets the file */
-    uint8_t file_id[32];        /* SHA-256 of the file */
+    uint8_t file_id[32];        /* made by the app */
 } Transfer_Key;
 
 static bool same_transfer(const Transfer_Key *a, const Transfer_Key *b)
@@ -856,9 +875,6 @@ static size_t read_filename(const uint8_t *field, uint8_t *name)
 }
 ```
 
-**Hash of a big file:** use `crypto_hash_sha256_init()`, `_update()` and `_final()` from
-libsodium, so you do not need the whole file in memory.
-
 **Use whole milliseconds** (`uint64_t`) for all times, from the clock in section 7. A `float`
 gets too coarse after some days, and then your timers stop. Do not use the date and time of
 the phone, it can jump.
@@ -868,12 +884,11 @@ the phone, it can jump.
 | what could go wrong | why it can not happen |
 |---|---|
 | both peers send each other the same file | `sender_key` and `receiver_key` are swapped: two different transfer keys |
-| an old packet arrives late | it names its file and its position, so the bytes are still right |
+| an old packet arrives late | it names its `file_id` and its position, so the bytes are still right |
 | a group number or peer id is used by somebody else now | they are never stored or sent |
 | another group member sends packets for your transfer | check 3: the peer is not in the key |
-| the sender comes back with other content | other content has another `file_id` |
+| the sender restarts and sends other content with the same `file_id` | it must use INIT, and INIT starts at byte 0 |
 | the peer sends more than `file_size` | such a DATA packet is ignored |
-| the file is damaged, or the peer lies about the `file_id` | the hash at the end is wrong |
 | a transfer never ends | 5 minutes without progress end it |
 | a client restarts and forgets everything | RESUME gets the answer END 6, or the 5 minutes are over |
 | a stopped or finished transfer starts again | ENDED is kept until END_ACK comes, or until the other side has given up |
