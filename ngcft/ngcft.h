@@ -223,7 +223,7 @@ void ngcft_feed(
 /* ------------------------------------------------------------------ */
 /* Generic demultiplexer (the old tox_ngc_ext feature).                */
 /* Custom packets whose first byte is NOT one of the file transfer ids */
-/* (0x88..0x8C, 0x8E, 0xB0) go to a handler you register per byte.     */
+/* (0x88..0x8C, 0xB0, 0xB1) go to a handler you register per byte.     */
 /* The handler gets the payload WITHOUT the leading id byte, fires     */
 /* without the internal lock, and may call any ngcft_* function.      */
 /* ------------------------------------------------------------------ */
@@ -232,7 +232,7 @@ typedef void ngcft_packet_cb(
     uint8_t packet_id, const uint8_t *payload, size_t payload_size,
     void *user_data);
 
-/* Returns false for reserved ids (0x00, 0x88..0x8C, 0x8E, 0xB0) or bad input. */
+/* Returns false for reserved ids (0x00, 0x88..0x8C, 0xB0, 0xB1) or bad input. */
 bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id, ngcft_packet_cb *cb, void *user_data);
 
 #ifdef __cplusplus

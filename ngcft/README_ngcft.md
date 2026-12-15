@@ -177,7 +177,7 @@ transfer stays dead even for the same public key, a new one works).
 
 ## Wire protocol
 
-First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0x8E are new):
+First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0xB1 are new):
 
 | id | packet | payload | channel |
 |---|---|---|---|
@@ -187,7 +187,7 @@ First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0x8E are new):
 | 0x8B | DATA | tf u8 + seq u16 + <=496 bytes | lossy |
 | 0x8C | DATA_ACK | tf u8 + up to 3 seq u16 | lossy |
 | 0xB0 | STOP | tf u8 + reason u8 | lossless |
-| 0x8E | INIT_DENY | tf u8 | lossless |
+| 0xB1 | INIT_DENY | tf u8 | lossless |
 
 All integers little-endian. Data rides the **lossy** channel on purpose so
 toxcore's own retransmission doesn't fight our congestion control; reliability

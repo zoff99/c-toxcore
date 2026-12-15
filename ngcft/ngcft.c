@@ -65,14 +65,14 @@ static uint64_t ngcft_current_time_monotonic(void)
 /* ================================================================== */
 
 /* Wire packet ids (first byte of every custom packet). 0x88..0x8C are
- * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0x8E are new here. */
+ * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0xB1 are new here. */
 #define NGCFT_PKT_REQUEST    0x88
 #define NGCFT_PKT_INIT       0x89
 #define NGCFT_PKT_INIT_ACK   0x8A
 #define NGCFT_PKT_DATA       0x8B
 #define NGCFT_PKT_DATA_ACK   0x8C
 #define NGCFT_PKT_STOP       0xB0
-#define NGCFT_PKT_INIT_DENY  0x8E
+#define NGCFT_PKT_INIT_DENY  0xB1
 
 /* Public Tox custom packet size cap (from tox.h of the fork). */
 #define NGCFT_MAX_PACKET 1373
