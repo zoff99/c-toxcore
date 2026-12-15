@@ -43,6 +43,8 @@ typedef struct U
     uint32_t seed;
     uint8_t file_id_seen[64];
     size_t file_id_size;
+    uint8_t filename_seen[NGCFT_MAX_FILENAME + 1];
+    size_t filename_size;
     uint32_t request_kind;
     uint8_t packet_id_seen;
 } U;
@@ -79,7 +81,8 @@ static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
     u->file_id_size = file_id_size <= 64 ? file_id_size : 64;
     memcpy(u->file_id_seen, file_id, u->file_id_size);
     u->seed = file_id_size > 0 ? file_id[0] : 0;
-    (void)filename; (void)filename_size;
+    memcpy(u->filename_seen, filename, filename_size + 1);   /* +1: zero byte */
+    u->filename_size = filename_size;
     (void)tox;
     (void)g;
     (void)p;
@@ -590,6 +593,86 @@ static bool test_reserved_ids(void)
     return true;
 }
 
+/* Offer one file with this filename and check what the receiver gets. */
+static bool filename_arrives(const uint8_t *filename, size_t filename_size)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    uint8_t id[32] = { 1 };
+    uint8_t tf = 0;
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100,
+                              filename, filename_size, &tf), "start");
+    mock_pump();
+
+    T_ASSERT_INT_EQ(b.recv_init_count, 1, "offer arrived");
+    T_ASSERT_INT_EQ(b.filename_size, filename_size, "filename size");
+    T_ASSERT_INT_EQ(b.filename_seen[filename_size], 0, "filename is zero terminated");
+
+    if (filename_size > 0)
+    {
+        T_ASSERT_MEM_EQ(b.filename_seen, filename, filename_size, "filename bytes");
+    }
+
+    teardown(&a, &b);
+    return true;
+}
+
+static bool test_filename_sizes(void)
+{
+    uint8_t name[256];
+    memset(name, 'x', sizeof(name));
+
+    T_ASSERT_TRUE(filename_arrives(NULL, 0), "no filename");
+    T_ASSERT_TRUE(filename_arrives((const uint8_t *)"cat.jpg", 7), "normal filename");
+    T_ASSERT_TRUE(filename_arrives(name, 255), "longest filename");
+
+    U a, b;
+    setup(&a, &b, NULL);
+    uint8_t id[32] = { 1 };
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 100, name, 256, NULL),
+                   "256 byte filename rejected");
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 100, NULL, 7, NULL),
+                   "NULL filename with a size rejected");
+    teardown(&a, &b);
+    return true;
+}
+
+/* Pin the byte layout of INIT and check packets that are too short or
+ * too long. Field sizes: packet id 1, kind 4, size 8, tf 1, file id 32. */
+static bool test_init_packet_layout(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    uint8_t init[302] = { 0xB2, 1, 0, 0, 0, 0xE8, 3, 0, 0, 0, 0, 0, 0, 5 };
+    init[14] = 0xDE;   /* first byte of the file id */
+    init[45] = 0xEF;   /* last byte of the file id */
+    memcpy(init + 46, "cat.jpg", 7);
+
+    for (size_t length = 1; length < 46; length++)
+    {
+        ngcft_feed(b.tox, 0, 1, init, length, b.ft);
+    }
+
+    ngcft_feed(b.tox, 0, 1, init, 46 + 256, b.ft);
+    T_ASSERT_INT_EQ(b.recv_init_count, 0, "too short and too long INITs dropped");
+
+    ngcft_feed(b.tox, 0, 1, init, 46 + 7, b.ft);
+    T_ASSERT_INT_EQ(b.recv_init_count, 1, "correct INIT accepted");
+    T_ASSERT_INT_EQ(b.last_tf, 5, "transfer id");
+    T_ASSERT_INT_EQ(b.file_id_seen[0], 0xDE, "first file id byte");
+    T_ASSERT_INT_EQ(b.file_id_seen[31], 0xEF, "last file id byte");
+    T_ASSERT_INT_EQ(b.filename_size, 7, "filename size");
+    T_ASSERT_MEM_EQ(b.filename_seen, "cat.jpg", 8, "filename with zero byte");
+
+    init[0] = 0x89;    /* the old INIT id of tox_ngc_ft1 */
+    init[13] = 6;      /* a new transfer id */
+    ngcft_feed(b.tox, 0, 1, init, 46 + 7, b.ft);
+    T_ASSERT_INT_EQ(b.recv_init_count, 1, "old INIT id ignored");
+
+    teardown(&a, &b);
+    return true;
+}
+
 int main(void)
 {
     TEST_SUITE("ngcft unit / core behaviour");
@@ -607,6 +690,8 @@ int main(void)
     RUN_TEST(test_solanaceae_ids_ignored);
     RUN_TEST(test_stop_and_deny_ids);
     RUN_TEST(test_reserved_ids);
+    RUN_TEST(test_filename_sizes);
+    RUN_TEST(test_init_packet_layout);
     SUITE_END();
 
     return test_summary("ngcft unit");

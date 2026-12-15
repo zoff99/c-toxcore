@@ -253,7 +253,7 @@ For fast, deterministic coverage without a real network, `ngcft/unit_test/`
 follows the `ngc_ppeerlist/unit_test/` blueprint: a Makefile (`make`,
 `make asan`, `make ubsan`, `make tsan`), a fork-isolated test framework,
 weak mocks of the four tox calls ngcft uses, and seven test files (unit,
-boundaries, adversarial, identity, limits, threading, mesh) - 39 tests in
+boundaries, adversarial, identity, limits, threading, mesh) - 41 tests in
 all, green under Normal, ASan, UBSan and TSan. The mesh file brings its
 own multi-peer group mock and crosses many files between several peers
 in both directions at once (including a 24-transfer four-peer mesh and a
