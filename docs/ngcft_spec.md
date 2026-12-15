@@ -164,6 +164,8 @@ Why 1336:
 with END_ACK. `END(TIMEOUT)` in this text means: an END packet with `reason` =
 `END_REASON_TIMEOUT`. The names are in the enum `End_Reason` below.
 
+Section 13 has a table for each packet with every single byte.
+
 `kind` is the type of file, for example 0 = file, 1 = avatar. It is only a hint for the
 app. It never identifies a transfer.
 
@@ -1153,4 +1155,197 @@ typedef bool ngcft_on_write_cb(const Transfer_Key *key, uint64_t position, const
 
 /* The transfer has ended. This is called exactly once for each transfer. */
 typedef void ngcft_on_ended_cb(const Transfer_Key *key, End_Reason reason, void *user_data);
+```
+
+## 13. Packet reference
+
+Every packet with every byte. *Byte* counts from 0. All numbers are little-endian. The examples
+use the same transfer everywhere: `group_id` = 32 times `01`, `sender_key` = 32 times `02`,
+`receiver_key` = 32 times `03`, `file_id` = 32 times `04`.
+
+### `0xC0` REQUEST
+
+| | |
+|---|---|
+| meaning | "please send me this file" |
+| direction | receiver to sender |
+| channel | lossless |
+| total size | **129 bytes** |
+| on the network | 242 bytes (IPv4) |
+| answer | INIT or END |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C0` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+
+```text
+ C0 | 01 x32 | 02 x32 | 03 x32 | 04 x32
+```
+
+### `0xC1` INIT
+
+| | |
+|---|---|
+| meaning | "I offer you this file", always from byte 0 |
+| direction | sender to receiver |
+| channel | lossless |
+| total size | **396 bytes** |
+| on the network | 506 bytes (IPv4) |
+| answer | INIT_ACK or END |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C1` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+| 129 to 132 | 4 | u32 | `kind` | type of file, only a hint for the app |
+| 133 to 140 | 8 | u64 | `file_size` | size of the file in bytes, can be 0 |
+| 141 to 395 | 255 | bytes | `filename` | UTF-8, filled up with `00`. A name of 255 bytes has no `00` at the end. |
+
+```text
+ C1 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 00 00 00 00 | 88 13 00 00 00 00 00 00 | 63 61 74 2E 6A 70 67, then 00 x248
+```
+
+### `0xC2` INIT_ACK
+
+| | |
+|---|---|
+| meaning | "yes, send from this position" |
+| direction | receiver to sender |
+| channel | lossless |
+| total size | **137 bytes** |
+| on the network | 250 bytes (IPv4) |
+| answer | DATA |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C2` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+| 129 to 136 | 8 | u64 | `position` | the receiver has all bytes before it. Multiple of 1336, or `file_size` |
+
+```text
+ C2 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 70 0A 00 00 00 00 00 00
+```
+
+### `0xC3` DATA
+
+| | |
+|---|---|
+| meaning | a piece of the file |
+| direction | sender to receiver |
+| channel | **lossy** |
+| total size | **26 to 1361 bytes** |
+| on the network | 1466 bytes for a full chunk (IPv4) |
+| answer | DATA_ACK, or END(COMPLETE) after the last one |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C3` |
+| 1 to 16 | 16 | bytes | `fingerprint` | first 16 bytes of the SHA-256 of all 4 IDs |
+| 17 to 24 | 8 | u64 | `position` | where these bytes belong in the file. Multiple of 1336, smaller than `file_size` |
+| 25 to the end (1360 at most) | 1 to 1336 | bytes | file bytes | 1336 bytes, only the last chunk can be smaller |
+
+```text
+ C3 | FE FE 0B 60 76 0D 09 AD 6B C1 AD D6 3E DF B2 7B | 70 0A 00 00 00 00 00 00 | ... 1336 bytes of the file ...
+```
+
+### `0xC4` DATA_ACK
+
+| | |
+|---|---|
+| meaning | "this is what I have" |
+| direction | receiver to sender |
+| channel | **lossy** |
+| total size | **29 bytes** |
+| on the network | 138 bytes (IPv4) |
+| answer | none |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C4` |
+| 1 to 16 | 16 | bytes | `fingerprint` | first 16 bytes of the SHA-256 of all 4 IDs |
+| 17 to 24 | 8 | u64 | `position` | the receiver has all bytes before it. Multiple of 1336, or `file_size` |
+| 25 to 28 | 4 | u32 | `chunk_bits` | bit `i` = 1: the chunk at `position + i * 1336` is also there. Bit 0 is always 0. |
+
+```text
+ C4 | FE FE 0B 60 76 0D 09 AD 6B C1 AD D6 3E DF B2 7B | 38 05 00 00 00 00 00 00 | 02 00 00 00
+```
+
+### `0xC5` END_ACK
+
+| | |
+|---|---|
+| meaning | "I know that it has ended" |
+| direction | both directions |
+| channel | lossless |
+| total size | **129 bytes** |
+| on the network | 242 bytes (IPv4) |
+| answer | none |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C5` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+
+```text
+ C5 | 01 x32 | 02 x32 | 03 x32 | 04 x32
+```
+
+### `0xC6` END
+
+| | |
+|---|---|
+| meaning | "this transfer has ended" |
+| direction | both directions |
+| channel | lossless |
+| total size | **130 bytes** |
+| on the network | 242 bytes (IPv4) |
+| answer | END_ACK |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C6` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+| 129 | 1 | u8 | `reason` | a value of `End_Reason`, see section 3 |
+
+```text
+ C6 | 01 x32 | 02 x32 | 03 x32 | 04 x32 | 05
+```
+
+### `0xC7` RESUME
+
+| | |
+|---|---|
+| meaning | "let us go on", or "do you still know this transfer?" |
+| direction | both directions |
+| channel | lossless |
+| total size | **129 bytes** |
+| on the network | 242 bytes (IPv4) |
+| answer | from the sender: INIT_ACK or END. From the receiver: RESUME or END |
+
+| byte | size | type | field | content |
+|---|---|---|---|---|
+| 0 | 1 | u8 | packet id | `C7` |
+| 1 to 32 | 32 | bytes | `group_id` | full group id (chat id) |
+| 33 to 64 | 32 | bytes | `sender_key` | public key of the peer that **has** the file |
+| 65 to 96 | 32 | bytes | `receiver_key` | public key of the peer that **gets** the file |
+| 97 to 128 | 32 | bytes | `file_id` | made by the app |
+
+```text
+ C7 | 01 x32 | 02 x32 | 03 x32 | 04 x32
 ```
