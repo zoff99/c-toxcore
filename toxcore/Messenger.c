@@ -4295,12 +4295,13 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
             m->onion == nullptr || m->onion_a == nullptr || m->onion_c == nullptr || m->fr_c == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
 #ifndef VANILLA_NACL
         kill_gca(m->group_announce);
 #endif /* VANILLA_NACL */
         netprof_kill(m->tcp_np);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -4320,9 +4321,10 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
     if (m->group_handler == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
         kill_gca(m->group_announce);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
