@@ -105,6 +105,7 @@ typedef enum NGCFT_State
     /* We are the sender. */
     NGCFT_STATE_OFFERED,      /* sends INIT, waits for INIT_ACK */
     NGCFT_STATE_SENDING,      /* sends DATA */
+    NGCFT_STATE_PAUSED,       /* sends RESUME, waits for INIT_ACK */
     /* We are the receiver. */
     NGCFT_STATE_DECIDING,     /* waits for ngcft_answer() */
     NGCFT_STATE_RECEIVING,    /* gets DATA */
@@ -646,6 +647,12 @@ static void ngcft_start_repeat(NGCFT_Transfer *t, uint64_t now)
 {
     t->repeat_gap = NGCFT_FIRST_REPEAT;
     t->repeat_time = now;
+
+    /* While we receive, RESUME is only needed after 30 s without progress. */
+    if (t->state == NGCFT_STATE_RECEIVING && t->last_move + NGCFT_STALL_TIME > now)
+    {
+        t->repeat_time = t->last_move + NGCFT_STALL_TIME;
+    }
 }
 
 /* Is it time to send the repeated packet? Then also set the next time. */
@@ -1079,7 +1086,8 @@ static void ngcft_handle_init_ack(NGCFT_Transfer *t, const uint8_t *data, NGCFT_
         return;
     }
 
-    if (t->state != NGCFT_STATE_OFFERED && t->state != NGCFT_STATE_SENDING)
+    if (t->state != NGCFT_STATE_OFFERED && t->state != NGCFT_STATE_SENDING
+        && t->state != NGCFT_STATE_PAUSED)
     {
         return;
     }
@@ -1285,6 +1293,28 @@ static void ngcft_handle_data_ack(NGCFT_Transfer *t, const uint8_t *data, uint64
     }
 }
 
+static void ngcft_handle_resume(NGCFT_Transfer *t, NGCFT_Reply *reply, uint64_t now)
+{
+    if (t == NULL)
+    {
+        /* Our client was restarted. Do not ask the user again. */
+        ngcft_refuse(NULL, NGCFT_END_REASON_UNKNOWN_TRANSFER, reply, now);
+    }
+    else if (t->state == NGCFT_STATE_ENDED)
+    {
+        ngcft_start_repeat(t, now);   /* send END again */
+    }
+    else if (t->state == NGCFT_STATE_RECEIVING)
+    {
+        t->send_init_ack = true;      /* go on at my position */
+    }
+    else if (t->state == NGCFT_STATE_SENDING || t->state == NGCFT_STATE_PAUSED)
+    {
+        t->state = NGCFT_STATE_PAUSED;
+        ngcft_start_repeat(t, now);   /* send RESUME back */
+    }
+}
+
 /* Returns what must be sent back directly. */
 static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NGCFT_Key *key,
                                        uint64_t now)
@@ -1325,6 +1355,12 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
         case NGCFT_PACKET_INIT_ACK:
         {
             ngcft_handle_init_ack(t, data, &reply, now);
+            break;
+        }
+
+        case NGCFT_PACKET_RESUME:
+        {
+            ngcft_handle_resume(t, &reply, now);
             break;
         }
 
@@ -1450,6 +1486,15 @@ static bool ngcft_check_transfer(NGCFT *ft, uint64_t number, NGCFT_Presence pres
         else if (presence == NGCFT_PRESENCE_OBSERVER)
         {
             ngcft_end_transfer(t, NGCFT_END_REASON_OBSERVER, now);
+        }
+    }
+
+    if (t->state == NGCFT_STATE_SENDING)
+    {
+        if (!is_there || now - t->last_move >= NGCFT_STALL_TIME)
+        {
+            t->state = NGCFT_STATE_PAUSED;
+            ngcft_start_repeat(t, now);
         }
     }
 
@@ -1652,6 +1697,8 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
     switch (t->state)
     {
         case NGCFT_STATE_OFFERED:
+        case NGCFT_STATE_PAUSED:
+        case NGCFT_STATE_RECEIVING:
         case NGCFT_STATE_ENDED:
         {
             is_due = ngcft_repeat_is_due(t, now);
@@ -1697,7 +1744,9 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
 
             default:
             {
-                is_sent = true;
+                /* PAUSED and RECEIVING */
+                is_sent = ngcft_send_header(tox, &copy.key, copy.i_am_sender,
+                                            NGCFT_PACKET_RESUME, 0);
                 break;
             }
         }
