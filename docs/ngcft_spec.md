@@ -41,7 +41,7 @@ This page is all you need to write a compatible client. The reference code is
 |---|---|---|
 | `CHUNK_SIZE` | 496 | file bytes in one DATA packet |
 | `FILE_ID_SIZE` | 32 | every `file_id` has exactly this size |
-| `MAX_FILENAME` | 255 | longest filename in bytes |
+| `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `MAX_FILE_SIZE` | 32505856 | 65536 chunks * 496 bytes (31 MiB) |
 
@@ -50,7 +50,7 @@ This page is all you need to write a compatible client. The reference code is
 | id | name | sent by | channel | total bytes |
 |---|---|---|---|---|
 | `0x88` | REQUEST | receiver | lossless | 37 |
-| `0xB2` | INIT | sender | lossless | 46 to 301 |
+| `0xB2` | INIT | sender | lossless | 301 |
 | `0x8A` | INIT_ACK | receiver | lossless | 2 |
 | `0x8B` | DATA | sender | **lossy** | 5 to 500 |
 | `0x8C` | DATA_ACK | receiver | **lossy** | 4, 6 or 8 |
@@ -63,7 +63,7 @@ The fields:
 |---|---|---|
 | `kind` | u32 | type of file. Your app picks the numbers. |
 | `file_id` | 32 bytes | which file, for example a SHA-256 hash. Always 32 bytes. |
-| `filename` | 0 to 255 bytes | UTF-8 text without a path and without a zero byte at the end. It has no length field: it is **the rest of the packet**. Empty means "no name". |
+| `filename` | 255 bytes | UTF-8 text without a path, filled up with null bytes (`00`). See [the filename field](#the-filename-field). |
 | `file_size` | u64 | size in bytes, 1 to `MAX_FILE_SIZE` |
 | `tf` | u8 | transfer id. The sender picks it in INIT. All later packets use it. |
 | `seq` | u16 | chunk number: 0, 1, 2, ... |
@@ -98,13 +98,45 @@ use its own timeout, because there is no "not found" answer.
  hex    B2     01 00 00 00    E8 03 00 00 00 00 00 00   05
 
  byte  14                       46
-      +------------------------+----------------------------+
- ...  | file_id (32 bytes)     | filename (0..255)          |
-      +------------------------+----------------------------+
- hex    DE AD BE EF 00 ... 00    63 61 74 2E 6A 70 67          "cat.jpg"
-
- filename size = packet length - 46
+      +------------------------+---------------------------------+
+ ...  | file_id (32 bytes)     | filename (255 bytes)            |
+      +------------------------+---------------------------------+
+ hex    DE AD BE EF 00 ... 00    63 61 74 2E 6A 70 67 00 ... 00
+                                 c  a  t  .  j  p  g  then 248 null bytes
 ```
+
+INIT is **always 301 bytes** long.
+
+#### The filename field
+
+The field always has 255 bytes. The name ends at the **first null byte**. If
+there is no null byte, the name is all 255 bytes.
+
+```text
+ normal name      | c  a  t  .  j  p  g  00 00 00 ... 00 00 |  "cat.jpg"
+ no name          | 00 00 00 00 00 00 00 00 00 00 ... 00 00 |  only null bytes
+ longest name     | x  x  x  x  x  x  x  x  x  x  ... x  x  |  255 bytes, NO null byte!
+ null byte inside | a  00 b  c  00 00 00 00 00 00 ... 00 00 |  "a", ignore the rest
+```
+
+* **Careful with the longest name:** it has no null byte at the end. Never use
+  `strlen()`, `strcpy()` or `printf("%s")` on the field. Copy it into a buffer of
+  **256** bytes first and put a null byte at the end (see section 6).
+* **No name** is allowed. Show something like "unnamed file" and pick your own name.
+* **Broken UTF-8:** replace every broken byte with `_` (`5F`). Do this when you
+  receive a name, and also before you send one. The length does not change.
+
+A UTF-8 character is *broken* if one of these is true. Then replace its first byte
+with `_` and continue with the next byte:
+
+| problem | example | becomes |
+|---|---|---|
+| no character starts with this byte | `61 FF` | `61 5F` |
+| a following byte is not `80` to `BF` | `C3 2E` | `5F 2E` |
+| the name ends in the middle of a character | `61 E2 82` | `61 5F 5F` |
+| written with more bytes than needed | `C0 AF` | `5F 5F` |
+| surrogate, U+D800 to U+DFFF | `ED A0 80` | `5F 5F 5F` |
+| bigger than U+10FFFF | `F4 90 80 80` | `5F 5F 5F 5F` |
 
 ### `0x8A` INIT_ACK: "yes, send it" and `0xB1` INIT_DENY: "no"
 
@@ -305,7 +337,7 @@ one you **receive**. End only the first match.
 ### Never trust the other side
 
 * Check the length **before** you read a field. Too short: ignore the packet.
-* REQUEST is not 37 bytes, or INIT is not 46 to 301 bytes: ignore the packet.
+* REQUEST is not 37 bytes, or INIT is not 301 bytes: ignore the packet.
 * The other side picked the **filename**. Before you save a file with it, remove
   `/`, `\`, `..` and control characters (bytes below 32, and 127). If nothing is
   left, use a name of your own.
@@ -354,7 +386,7 @@ static uint64_t get_number(const uint8_t *p, int count)
 ```
 
 Build an INIT packet. `out` needs room for 301 bytes, `file_id` must have 32 bytes.
-Returns the packet length, or 0 if the filename is too long:
+Use `""` for no name. Returns the packet length, or 0 if the filename is too long:
 
 ```c
 static size_t build_init(uint8_t *out, uint32_t kind, uint64_t file_size, uint8_t tf,
@@ -372,8 +404,109 @@ static size_t build_init(uint8_t *out, uint32_t kind, uint64_t file_size, uint8_
     put_number(out + 5, file_size, 8);
     out[13] = tf;
     memcpy(out + 14, file_id, 32);
-    memcpy(out + 46, filename, filename_size);
-    return 46 + filename_size;
+    memset(out + 46, 0, 255);                    /* fill the field with null bytes */
+    memcpy(out + 46, filename, filename_size);   /* then write the name over them */
+    return 301;
+}
+```
+
+Read the filename field of an INIT packet. `field` is byte 46 of the packet, `name`
+needs room for 256 bytes. Returns the length of the name, 0 means no name:
+
+```c
+/* Size of the UTF-8 character at p (1 to 4 bytes), or 0 if it is broken.
+ * bytes_left says how many bytes may be read. */
+static size_t utf8_char_size(const uint8_t *p, size_t bytes_left)
+{
+    uint8_t first = p[0];
+    size_t size;
+    uint32_t code;        /* the unicode number of the character */
+    uint32_t min_code;    /* smaller numbers must use fewer bytes */
+
+    if (first < 0x80)
+    {
+        return 1;         /* plain ASCII */
+    }
+    else if ((first & 0xE0) == 0xC0)
+    {
+        size = 2;
+        code = first & 0x1F;
+        min_code = 0x80;
+    }
+    else if ((first & 0xF0) == 0xE0)
+    {
+        size = 3;
+        code = first & 0x0F;
+        min_code = 0x800;
+    }
+    else if ((first & 0xF8) == 0xF0)
+    {
+        size = 4;
+        code = first & 0x07;
+        min_code = 0x10000;
+    }
+    else
+    {
+        return 0;         /* no character can start with this byte */
+    }
+
+    if (size > bytes_left)
+    {
+        return 0;         /* the name ends in the middle of a character */
+    }
+
+    for (size_t i = 1; i < size; i++)
+    {
+        if ((p[i] & 0xC0) != 0x80)
+        {
+            return 0;     /* not a continuation byte */
+        }
+
+        code = (code << 6) | (p[i] & 0x3F);
+    }
+
+    bool is_surrogate = code >= 0xD800 && code <= 0xDFFF;
+
+    if (code < min_code || code > 0x10FFFF || is_surrogate)
+    {
+        return 0;         /* these numbers are not allowed in UTF-8 */
+    }
+
+    return size;
+}
+
+/* Replace every broken UTF-8 byte with '_'. The length stays the same. */
+static void fix_utf8(uint8_t *text, size_t length)
+{
+    size_t pos = 0;
+
+    while (pos < length)
+    {
+        size_t char_size = utf8_char_size(text + pos, length - pos);
+
+        if (char_size == 0)
+        {
+            text[pos] = '_';
+            char_size = 1;
+        }
+
+        pos += char_size;
+    }
+}
+
+static size_t read_filename(const uint8_t *field, uint8_t *name)
+{
+    size_t length = 0;
+
+    while (length < 255 && field[length] != 0)
+    {
+        name[length] = field[length];
+        length++;
+    }
+
+    name[length] = 0;   /* works for 255 bytes too, because name has 256 */
+    fix_utf8(name, length);
+    return length;
 }
 ```
 
@@ -397,7 +530,7 @@ static void on_packet(const uint8_t *data, size_t length)
 
         case 0xB2:
         {
-            /* INIT: needs length 46 to 301 */
+            /* INIT: needs length 301 */
             break;
         }
 
