@@ -71,7 +71,8 @@ static void on_request(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
 
 static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                     const uint8_t *file_id, size_t file_id_size,
-                    uint8_t tf, uint64_t size, void *ud)
+                    uint8_t tf, uint64_t size,
+                    const uint8_t *filename, size_t filename_size, void *ud)
 {
     U *u = (U *)ud;
     u->recv_init_count++;
@@ -81,6 +82,7 @@ static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
     u->file_id_size = file_id_size <= 64 ? file_id_size : 64;
     memcpy(u->file_id_seen, file_id, u->file_id_size);
     u->seed = file_id_size > 0 ? file_id[0] : 0;
+    (void)filename; (void)filename_size;
     (void)tox; (void)g; (void)p; (void)kind; (void)size;
     return u->accept;
 }
@@ -234,7 +236,7 @@ static bool test_garbage_flood(void)
 
     uint8_t id[32] = { 0x33, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 300000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 300000, NULL, 0, &tf), "start");
 
     /* Feed pure garbage to b alongside the real transfer. */
     uint8_t junk[64];
@@ -285,7 +287,7 @@ static bool test_lossy_link(void)
 
     uint8_t id[32] = { 0x44, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 200000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 200000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 20000), "completes under loss");
     T_ASSERT_INT_EQ(b.recv_bytes, 200000, "all bytes under loss");
     T_ASSERT_TRUE(b.recv_ok, "data verifies under loss/reorder/dup");
@@ -303,7 +305,7 @@ static bool test_blackhole_timeout_then_resume(void)
 
     uint8_t id[32] = { 0x55, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "data flows first");
 
     mock_net_blackhole(true);
@@ -317,7 +319,7 @@ static bool test_blackhole_timeout_then_resume(void)
     a.seed = 0x56;   /* match the new file_id's first byte */
     uint8_t id2[32] = { 0x56, 1, 2, 3 };
     uint8_t tf2 = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 50000, &tf2), "restart");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 50000, NULL, 0, &tf2), "restart");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 10000), "recovers");
     T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_COMPLETED, "fresh transfer completes");
     T_ASSERT_TRUE(b.recv_ok, "fresh data verifies");
@@ -335,7 +337,7 @@ static bool test_wrong_tf_ignored(void)
 
     uint8_t id[32] = { 0x66, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
 
     /* Hand-crafted DATA for a transfer id that does not exist (tf=200).

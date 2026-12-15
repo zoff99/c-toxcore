@@ -269,7 +269,7 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
         uint8_t tf = 0;
         bool ok = ngcft_start(app->ft, tox, group_number, peer_id,
-                              file_kind, file_id, file_id_size, s->size, &tf);
+                              file_kind, file_id, file_id_size, s->size, NULL, 0, &tf);
         s->tf = tf;
         dbg(2, "[%d] recv_request: answered with ngcft_start ok=%d tf=%u size=%llu\n",
             app->num, (int)ok, tf, (unsigned long long)s->size);
@@ -278,7 +278,8 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
 static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
                          uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
-                         uint8_t transfer_id, uint64_t file_size, void *user_data)
+                         uint8_t transfer_id, uint64_t file_size,
+                         const uint8_t *filename, size_t filename_size, void *user_data)
 {
     App *app = (App *)user_data;
     dbg(2, "[%d] recv_init: g=%u peer=%u kind=%u id_size=%zu tf=%u size=%llu\n",
@@ -660,7 +661,7 @@ static bool start_send(App *app, uint32_t peer_id, uint32_t kind,
 
     uint8_t tf = 0;
     bool ok = ngcft_start(app->ft, app->tox, app->group, peer_id,
-                          kind, id, id_size, size, &tf);
+                          kind, id, id_size, size, NULL, 0, &tf);
     s->tf = tf;
     *out_tf = tf;
     dbg(2, "[%d] start_send: kind=%u size=%llu seed=%u -> ok=%d tf=%u\n",
@@ -847,17 +848,17 @@ int main(void)
     uint8_t tfx = 0;
 
     bool r_null = ngcft_start(a.ft, a.tox, a.group, a.other_peer_id,
-                              1, NULL, 32, 1000ULL, &tfx);
+                              1, NULL, 32, 1000ULL, NULL, 0, &tfx);
     dbg(2, "[1] ngcft_start NULL id: ok=%d (expected 0)\n", (int)r_null);
     CHECK_OR_FAIL(!r_null, "FAIL: NULL file id accepted");
 
     bool r_zero = ngcft_start(a.ft, a.tox, a.group, a.other_peer_id,
-                              1, id, sizeof(id), 0ULL, &tfx);
+                              1, id, sizeof(id), 0ULL, NULL, 0, &tfx);
     dbg(2, "[1] ngcft_start size 0: ok=%d (expected 0)\n", (int)r_zero);
     CHECK_OR_FAIL(!r_zero, "FAIL: size 0 accepted");
 
     bool r_huge = ngcft_start(a.ft, a.tox, a.group, a.other_peer_id,
-                              1, id, sizeof(id), 0xFFFFFFFFFFFFFFFFULL, &tfx);
+                              1, id, sizeof(id), 0xFFFFFFFFFFFFFFFFULL, NULL, 0, &tfx);
     dbg(2, "[1] ngcft_start size 2^64-1: ok=%d (expected 0)\n", (int)r_huge);
     CHECK_OR_FAIL(!r_huge, "FAIL: oversized file accepted");
 

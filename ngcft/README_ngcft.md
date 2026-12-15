@@ -89,7 +89,8 @@ ngcft_request(ft, tox, group_number, peer_id, kind, file_id, 32);
 
 /* push model: offer a file; they get on_recv_init, data flows on accept */
 uint8_t tf;
-ngcft_start(ft, tox, group_number, peer_id, kind, file_id, 32, size, &tf);
+ngcft_start(ft, tox, group_number, peer_id, kind, file_id, 32, size,
+            (const uint8_t *)"cat.jpg", 7, &tf);
 
 /* cancel either direction at any time */
 ngcft_stop(ft, tox, group_number, peer_id, tf, app_reason_byte);
@@ -187,7 +188,7 @@ First byte = packet id (0x88..0x8C come from ft1; 0xB0..0xB2 are new):
 | 0x8C | DATA_ACK | tf u8 + up to 3 seq u16 | lossy |
 | 0xB0 | STOP | tf u8 + reason u8 | lossless |
 | 0xB1 | INIT_DENY | tf u8 | lossless |
-| 0xB2 | INIT | kind u32 + size u64 + tf u8 + file_id (32 bytes) | lossless |
+| 0xB2 | INIT | kind u32 + size u64 + tf u8 + file_id (32 bytes) + filename (0 to 255 bytes) | lossless |
 
 0x89 was the INIT of ft1. ngcft ignores it, so it cannot exchange files
 with ft1 clients any more.

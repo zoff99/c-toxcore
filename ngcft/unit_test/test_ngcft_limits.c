@@ -70,7 +70,8 @@ static void on_request(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
 
 static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                     const uint8_t *file_id, size_t file_id_size,
-                    uint8_t tf, uint64_t size, void *ud)
+                    uint8_t tf, uint64_t size,
+                    const uint8_t *filename, size_t filename_size, void *ud)
 {
     U *u = (U *)ud;
     u->recv_init_count++;
@@ -80,6 +81,7 @@ static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
     u->file_id_size = file_id_size <= 64 ? file_id_size : 64;
     memcpy(u->file_id_seen, file_id, u->file_id_size);
     u->seed = file_id_size > 0 ? file_id[0] : 0;
+    (void)filename; (void)filename_size;
     (void)tox; (void)g; (void)p; (void)kind; (void)size;
     return u->accept;
 }
@@ -235,7 +237,7 @@ static bool test_many_concurrent(void)
     for (int i = 0; i < 12; i++)
     {
         uint8_t id[32] = { 0x71, (uint8_t)i, 0, 0 };
-        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 30000, &tfs[i]),
+        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 30000, NULL, 0, &tfs[i]),
                       "start concurrent");
     }
 
@@ -268,7 +270,7 @@ static bool test_tf_wraparound(void)
     {
         uint8_t id[32] = { 0x72, (uint8_t)i, 0, 0 };
         uint8_t tf = 0;
-        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000, &tf),
+        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000, NULL, 0, &tf),
                       "start tiny");
         a.ended_count = 0;
         b.ended_count = 0;
@@ -291,7 +293,7 @@ static bool test_sustained_window(void)
 
     uint8_t id[32] = { 0x73, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000000, &tf), "start 1MB");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000000, NULL, 0, &tf), "start 1MB");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 30000), "1MB completes");
     T_ASSERT_INT_EQ(b.recv_bytes, 1000000, "1MB received");
     T_ASSERT_TRUE(b.recv_ok, "1MB verifies");

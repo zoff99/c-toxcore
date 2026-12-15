@@ -56,9 +56,11 @@ static void thr_request(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
 
 static bool thr_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                      const uint8_t *file_id, size_t n, uint8_t tf,
-                     uint64_t size, void *ud)
+                     uint64_t size,
+                     const uint8_t *filename, size_t filename_size, void *ud)
 {
     atomic_fetch_add(&g_init_count, 1);
+    (void)filename; (void)filename_size;
     (void)tox; (void)g; (void)p; (void)kind; (void)file_id; (void)n;
     (void)tf; (void)size; (void)ud;
     return true;
@@ -161,7 +163,7 @@ static void *worker(void *arg)
                 /* Cap live transfers so memory stays bounded under TSan. */
                 if (atomic_fetch_add(&g_starts, 1) < 250)
                 {
-                    ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, sizeof(id), 4000, &tf);
+                    ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, sizeof(id), 4000, NULL, 0, &tf);
                 }
                 else
                 {
@@ -269,8 +271,10 @@ static void kill_from_cb(Tox *tox, uint32_t g, uint32_t p, uint8_t tf,
 
 static bool on_init_accept(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                            const uint8_t *file_id, size_t n, uint8_t tf,
-                           uint64_t size, void *ud)
+                           uint64_t size,
+                           const uint8_t *filename, size_t filename_size, void *ud)
 {
+    (void)filename; (void)filename_size;
     (void)tox; (void)g; (void)p; (void)kind; (void)file_id; (void)n;
     (void)tf; (void)size; (void)ud;
     return true;
@@ -314,7 +318,7 @@ static bool test_kill_from_callback_refused(void)
 
     uint8_t id[32] = { 0x91, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(p.ft_a, p.tox_a, 0, 1, 1, id, sizeof(id), 5000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(p.ft_a, p.tox_a, 0, 1, 1, id, sizeof(id), 5000, NULL, 0, &tf), "start");
 
     bool ended = false;
 

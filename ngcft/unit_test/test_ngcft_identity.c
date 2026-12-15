@@ -72,7 +72,8 @@ static void on_request(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
 
 static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                     const uint8_t *file_id, size_t file_id_size,
-                    uint8_t tf, uint64_t size, void *ud)
+                    uint8_t tf, uint64_t size,
+                    const uint8_t *filename, size_t filename_size, void *ud)
 {
     U *u = (U *)ud;
     u->recv_init_count++;
@@ -82,6 +83,7 @@ static bool on_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
     u->file_id_size = file_id_size <= 64 ? file_id_size : 64;
     memcpy(u->file_id_seen, file_id, u->file_id_size);
     u->seed = file_id_size > 0 ? file_id[0] : 0;
+    (void)filename; (void)filename_size;
     (void)tox; (void)g; (void)p; (void)kind; (void)size;
     return u->accept;
 }
@@ -229,7 +231,7 @@ static bool test_identity_epoch_flip(void)
 
     uint8_t id[32] = { 0x21, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
     uint64_t pulled_frozen = a.pulled;
@@ -257,7 +259,7 @@ static bool test_peer_gone(void)
 
     uint8_t id[32] = { 0x22, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
 
     mock_set_peer_present(false);
@@ -278,7 +280,7 @@ static bool test_group_gone(void)
 
     uint8_t id[32] = { 0x23, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
 
     mock_set_group_present(false);
@@ -299,7 +301,7 @@ static bool test_new_transfer_after_replacement(void)
 
     uint8_t id[32] = { 0x24, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start old");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, NULL, 0, &tf), "start old");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
 
@@ -313,7 +315,7 @@ static bool test_new_transfer_after_replacement(void)
     a.seed = 0x25;
     uint8_t id2[32] = { 0x25, 1, 2, 3 };
     uint8_t tf2 = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 60000, &tf2), "start new");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 60000, NULL, 0, &tf2), "start new");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 10000), "new completes");
     T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_COMPLETED, "new COMPLETED");
     T_ASSERT_INT_EQ(b.recv_bytes, 60000, "new got all bytes");
@@ -334,7 +336,7 @@ static bool test_receive_drops_on_mismatch(void)
 
     uint8_t id[32] = { 0x26, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 200000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 200000, NULL, 0, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
 

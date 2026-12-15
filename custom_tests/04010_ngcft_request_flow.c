@@ -268,7 +268,7 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
         uint8_t tf = 0;
         bool ok = ngcft_start(app->ft, tox, group_number, peer_id,
-                              file_kind, file_id, file_id_size, s->size, &tf);
+                              file_kind, file_id, file_id_size, s->size, NULL, 0, &tf);
         s->tf = tf;
         dbg(2, "[%d] recv_request: answered with ngcft_start ok=%d tf=%u size=%llu\n",
             app->num, (int)ok, tf, (unsigned long long)s->size);
@@ -277,7 +277,8 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
 static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
                          uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
-                         uint8_t transfer_id, uint64_t file_size, void *user_data)
+                         uint8_t transfer_id, uint64_t file_size,
+                         const uint8_t *filename, size_t filename_size, void *user_data)
 {
     App *app = (App *)user_data;
     dbg(2, "[%d] recv_init: g=%u peer=%u kind=%u id_size=%zu tf=%u size=%llu\n",

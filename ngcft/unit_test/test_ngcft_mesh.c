@@ -321,7 +321,8 @@ static void mesh_pump(void)
 
 static bool mesh_recv_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
                            const uint8_t *file_id, size_t id_size, uint8_t tf,
-                           uint64_t size, void *ud)
+                           uint64_t size,
+                           const uint8_t *filename, size_t filename_size, void *ud)
 {
     MeshPeer *me = (MeshPeer *)ud;
 
@@ -342,6 +343,7 @@ static bool mesh_recv_init(Tox *tox, uint32_t g, uint32_t p, uint32_t kind,
         }
     }
 
+    (void)filename; (void)filename_size;
     (void)tox;
     (void)g;
     (void)kind;
@@ -476,7 +478,7 @@ static bool mesh_start(int from, int to, uint32_t seed, uint64_t size)
     uint8_t tf = 0;
 
     if (!ngcft_start(a->ft, a->tox, MESH_GROUP, g_peers[to].peer_id,
-                     1, id, sizeof(id), size, &tf))
+                     1, id, sizeof(id), size, NULL, 0, &tf))
     {
         return false;
     }

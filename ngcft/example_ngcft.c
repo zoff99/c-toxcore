@@ -29,6 +29,7 @@
 #define DEMO_FILE_SIZE 100000
 #define DEMO_FILE_KIND 1
 static const uint8_t DEMO_FILE_ID[NGCFT_FILE_ID_SIZE] = "DEMO";
+static const char DEMO_FILE_NAME[] = "demo.bin";
 
 typedef struct App
 {
@@ -65,7 +66,9 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
         uint8_t transfer_id = 0;
         bool ok = ngcft_start(app->ft, tox, group_number, peer_id,
                                DEMO_FILE_KIND, file_id, file_id_size,
-                               DEMO_FILE_SIZE, &transfer_id);
+                               DEMO_FILE_SIZE,
+                               (const uint8_t *)DEMO_FILE_NAME, strlen(DEMO_FILE_NAME),
+                               &transfer_id);
         printf("request: offering DEMO, start=%d tf=%u\n", (int)ok, transfer_id);
     }
 }
@@ -74,7 +77,8 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
                          uint32_t file_kind, const uint8_t *file_id,
                          size_t file_id_size, uint8_t transfer_id,
-                         uint64_t file_size, void *user_data)
+                         uint64_t file_size, const uint8_t *filename,
+                         size_t filename_size, void *user_data)
 {
     App *app = (App *)user_data;
     (void)tox;
@@ -84,6 +88,8 @@ static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
     (void)file_id;
     (void)file_id_size;
     (void)transfer_id;
+    (void)filename;        /* clean it before you use it as a path! */
+    (void)filename_size;
 
     if (file_size > 16 * 1024 * 1024)
     {
@@ -239,7 +245,8 @@ int main(void)
      * or push it to them without being asked:
      *   ngcft_start(app.ft, app.tox, app.group_number, peer_id,
      *                DEMO_FILE_KIND, DEMO_FILE_ID, NGCFT_FILE_ID_SIZE,
-     *                DEMO_FILE_SIZE, &tf);
+     *                DEMO_FILE_SIZE, (const uint8_t *)DEMO_FILE_NAME,
+     *                strlen(DEMO_FILE_NAME), &tf);
      * ... */
 
     /* STEP 5: the main loop. Call tox_iterate() and ngcft_iterate()

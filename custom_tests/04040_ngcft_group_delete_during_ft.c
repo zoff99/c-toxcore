@@ -271,7 +271,7 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
         uint8_t tf = 0;
         bool ok = ngcft_start(app->ft, tox, group_number, peer_id,
-                              file_kind, file_id, file_id_size, s->size, &tf);
+                              file_kind, file_id, file_id_size, s->size, NULL, 0, &tf);
         s->tf = tf;
         dbg(2, "[%d] recv_request: answered with ngcft_start ok=%d tf=%u size=%llu\n",
             app->num, (int)ok, tf, (unsigned long long)s->size);
@@ -280,7 +280,8 @@ static void on_recv_request(Tox *tox, uint32_t group_number, uint32_t peer_id,
 
 static bool on_recv_init(Tox *tox, uint32_t group_number, uint32_t peer_id,
                          uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
-                         uint8_t transfer_id, uint64_t file_size, void *user_data)
+                         uint8_t transfer_id, uint64_t file_size,
+                         const uint8_t *filename, size_t filename_size, void *user_data)
 {
     App *app = (App *)user_data;
     dbg(2, "[%d] recv_init: g=%u peer=%u kind=%u id_size=%zu tf=%u size=%llu\n",
@@ -662,7 +663,7 @@ static bool start_send(App *app, uint32_t peer_id, uint32_t kind,
 
     uint8_t tf = 0;
     bool ok = ngcft_start(app->ft, app->tox, app->group, peer_id,
-                          kind, id, id_size, size, &tf);
+                          kind, id, id_size, size, NULL, 0, &tf);
     s->tf = tf;
     *out_tf = tf;
     dbg(2, "[%d] start_send: kind=%u size=%llu seed=%u -> ok=%d tf=%u\n",
@@ -858,7 +859,7 @@ int main(void)
     uint8_t idx[32] = { 0xEE, 0x09, 0x09, 0x09 };
     uint8_t tfx = 0;
     bool ok_start = ngcft_start(b.ft, b.tox, b.group, b.other_peer_id,
-                                1, idx, sizeof(idx), 1000ULL, &tfx);
+                                1, idx, sizeof(idx), 1000ULL, NULL, 0, &tfx);
     dbg(2, "[2] ngcft_start on deleted group: ok=%d (expected 0)\n", (int)ok_start);
     CHECK_OR_FAIL(!ok_start, "FAIL: ngcft_start succeeded on a deleted group");
 

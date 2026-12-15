@@ -83,6 +83,9 @@ extern "C" {
  * ngcft_request() and ngcft_start() return false for any other size. */
 #define NGCFT_FILE_ID_SIZE 32
 
+/* Maximum size of a filename in bytes (like TOX_MAX_FILENAME_LENGTH). */
+#define NGCFT_MAX_FILENAME 255
+
 /* Maximum chunks in flight per transfer (send window cap). */
 #define NGCFT_MAX_WINDOW 32
 
@@ -129,11 +132,17 @@ typedef void ngcft_recv_request_cb(
     void *user_data);
 
 /* A peer offers you a file. Return true to accept, false to deny.
- * The library sends INIT_ACK or INIT_DENY for you afterwards. */
+ * The library sends INIT_ACK or INIT_DENY for you afterwards.
+ *
+ * filename is never NULL and always ends with a zero byte, which is not
+ * counted in filename_size. filename_size is 0 if there is no name.
+ * SECURITY: the peer picked this name. Before you use it as a path,
+ * remove '/', '\', ".." and control characters. */
 typedef bool ngcft_recv_init_cb(
     Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
     uint8_t transfer_id, uint64_t file_size,
+    const uint8_t *filename, size_t filename_size,
     void *user_data);
 
 /* The box asks YOU for data: fill exactly data_size bytes at offset
@@ -176,11 +185,14 @@ bool ngcft_request(
 
 /* Offer a file to a peer (the "start" port). On success *out_transfer_id
  * receives the new id (may be NULL if you don't care). The peer gets
- * recv_init_cb; data starts flowing once they accept. */
+ * recv_init_cb; data starts flowing once they accept.
+ * filename is UTF-8 without any path, at most NGCFT_MAX_FILENAME bytes.
+ * Use NULL and 0 to send no filename. */
 bool ngcft_start(
     NGCFT *ft, Tox *tox, uint32_t group_number, uint32_t peer_id,
     uint32_t file_kind, const uint8_t *file_id, size_t file_id_size,
-    uint64_t file_size, uint8_t *out_transfer_id);
+    uint64_t file_size, const uint8_t *filename, size_t filename_size,
+    uint8_t *out_transfer_id);
 
 /* Stop a transfer (send or receive direction) and tell the peer why.
  * reason is one app-defined byte, passed through to the peer's STOP
