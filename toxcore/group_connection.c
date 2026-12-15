@@ -77,6 +77,15 @@ uint16_t gcc_get_array_index(uint64_t message_id)
 
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id)
 {
+    /* A new connection or session starts the message ids over. Messages
+     * still in the send array belong to the old session: drop them, or
+     * their old entries would block the reused ids and sending would stall.
+     */
+    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i)
+    {
+        clear_array_entry(&gconn->send_array[i]);
+    }
+
     gconn->send_message_id = id;
     gconn->send_array_start = id % GCC_BUFFER_SIZE;
 }

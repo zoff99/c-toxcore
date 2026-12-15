@@ -64,7 +64,8 @@ bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id
 
 /** @brief Sets the send_message_id and send_array_start for `gconn` to `id`.
  *
- * This should only be used to initialize a new lossless connection.
+ * This should only be used to initialize a new lossless connection or session.
+ * Messages still in the send array belong to the old one, so they are dropped.
  */
 non_null()
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id);
