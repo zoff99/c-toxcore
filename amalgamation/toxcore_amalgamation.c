@@ -14277,7 +14277,8 @@ bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id
 
 /** @brief Sets the send_message_id and send_array_start for `gconn` to `id`.
  *
- * This should only be used to initialize a new lossless connection.
+ * This should only be used to initialize a new lossless connection or session.
+ * Messages still in the send array belong to the old one, so they are dropped.
  */
 non_null()
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id);
@@ -39595,6 +39596,15 @@ uint16_t gcc_get_array_index(uint64_t message_id)
 
 void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id)
 {
+    /* A new connection or session starts the message ids over. Messages
+     * still in the send array belong to the old session: drop them, or
+     * their old entries would block the reused ids and sending would stall.
+     */
+    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i)
+    {
+        clear_array_entry(&gconn->send_array[i]);
+    }
+
     gconn->send_message_id = id;
     gconn->send_array_start = id % GCC_BUFFER_SIZE;
 }
@@ -46843,12 +46853,13 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
             m->onion == nullptr || m->onion_a == nullptr || m->onion_c == nullptr || m->fr_c == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
 #ifndef VANILLA_NACL
         kill_gca(m->group_announce);
 #endif /* VANILLA_NACL */
         netprof_kill(m->tcp_np);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -46868,9 +46879,10 @@ Messenger *new_messenger(Mono_Time *mono_time, const Random *rng, const Network 
     if (m->group_handler == nullptr) {
         kill_onion(m->onion);
         kill_onion_announce(m->onion_a);
+        /* Friend connections use the onion client, so they must be killed first. */
+        kill_friend_connections(m->fr_c);
         kill_onion_client(m->onion_c);
         kill_gca(m->group_announce);
-        kill_friend_connections(m->fr_c);
         kill_announcements(m->announce);
         kill_forwarding(m->forwarding);
         kill_net_crypto(m->net_crypto);
@@ -76879,24 +76891,33 @@ int groupchat_disable_av(const Group_Chats *g_c, uint32_t groupnumber)
     const int numpeers = group_number_peers(g_c, groupnumber, false);
 
     if (numpeers < 0) {
-        kill_group_av(group_av);
+        /* The peer count is unknown, so no peers were cleared. The groupchat
+         * still points at the A/V object, so it must stay alive.
+         */
         return -1;
     }
 
     for (uint32_t i = 0; i < numpeers; ++i) {
-        group_av_peer_delete(group_av, groupnumber, group_peer_get_object(g_c, groupnumber, i));
+        /* Detach the peer object from the groupchat before deleting it, so
+         * nothing can reach it after it has been freed.
+         */
+        void *peer_object = group_peer_get_object(g_c, groupnumber, i);
         group_peer_set_object(g_c, groupnumber, i, nullptr);
+        group_av_peer_delete(group_av, groupnumber, peer_object);
     }
-
-    kill_group_av(group_av);
 
     if (group_set_object(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_new(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_delete(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_delete(g_c, groupnumber, nullptr) == -1) {
+        /* Clearing failed and the groupchat may still reference the A/V
+         * object, so it must not be freed here.
+         */
         return -1;
     }
 
+    /* Every clear step succeeded, so it is now safe to free the A/V object. */
+    kill_group_av(group_av);
     return 0;
 }
 
