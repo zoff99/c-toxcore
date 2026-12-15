@@ -659,6 +659,9 @@ wakes up, before you send anything:
 
 ## 8. Code to start with
 
+`Transfer_Key` and all code in this section are for use **inside** of ngcft. The app never sees
+them, see section 12.
+
 ```c
 typedef struct Transfer_Key
 {
@@ -1100,18 +1103,36 @@ ngcft is a black box. The app works with the **full IDs only**, in both directio
 
 ```text
         THE APP                                    ngcft
- +------------------+   Transfer_Key (128 bytes)  +-----------------------------+
- |                  |---------------------------->|  fingerprint                |
- | full IDs only    |                             |  group numbers, peer ids    |---> Tox
+ +------------------+    group_id, sender_key,    +-----------------------------+
+ |                  |    receiver_key, file_id    |  Transfer_Key, fingerprint  |
+ | full IDs only    |---------------------------->|  group numbers, peer ids    |---> Tox
  |                  |<----------------------------|  chunks, acks, repeating    |
- +------------------+   Transfer_Key (128 bytes)  +-----------------------------+
+ +------------------+    the same 4 full IDs      +-----------------------------+
 ```
 
-* Every function takes a full `Transfer_Key`. Every callback gives a full `Transfer_Key`.
-* The fingerprint, packet ids, group numbers and peer ids **never** appear in the API, in a
-  callback or in an error message.
-* The app fills in all 4 IDs. ngcft returns `false` if the group does not exist, or if neither
-  `sender_key` nor `receiver_key` is your own key in this group.
+* Every function takes the 4 full IDs as **separate values**, in the style of the Tox API. Every
+  callback gives the 4 full IDs as separate values.
+* `Transfer_Key`, the fingerprint, packet ids, group numbers and peer ids are **internal**. They
+  never appear in the API, in a callback or in an error message.
+
+| parameter | size in bytes |
+|---|---|
+| `group_id` | `TOX_GROUP_CHAT_ID_SIZE` (32) |
+| `sender_key` | `TOX_GROUP_PEER_PUBLIC_KEY_SIZE` (32) |
+| `receiver_key` | `TOX_GROUP_PEER_PUBLIC_KEY_SIZE` (32) |
+| `file_id` | `TOX_FILE_ID_LENGTH` (32) |
+
+* The order is always the same: `group_id`, `sender_key`, `receiver_key`, `file_id`.
+* The 4 IDs look alike for the compiler, so it can not warn if you mix them up. ngcft checks them:
+
+| function | returns `false` if |
+|---|---|
+| `ngcft_offer()`, `ngcft_request()` | the group does not exist, your own key is not in the right place, or the peer is not in the group now |
+| `ngcft_answer()`, `ngcft_stop()` | ngcft has no such transfer. They also work while the peer is away. |
+
+* ngcft can not notice a wrong `file_id` in a new transfer.
+* ngcft copies the IDs. In a callback, the pointers are only valid until the callback returns.
+  Copy the bytes if you need them later.
 
 The functions and callbacks (draft):
 
@@ -1120,41 +1141,55 @@ typedef struct NGCFT NGCFT;
 
 /* ---- the app calls these ---- */
 
-/* Offer a file. key->sender_key must be your own key. */
-bool ngcft_offer(NGCFT *ft, Tox *tox, const Transfer_Key *key, uint32_t kind, uint64_t file_size,
-                 const uint8_t *filename, size_t filename_size);
+/* Offer a file. sender_key must be your own key. */
+bool ngcft_offer(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                 const uint8_t *receiver_key, const uint8_t *file_id,
+                 uint32_t kind, uint64_t file_size, const uint8_t *filename,
+                 size_t filename_length);
 
-/* Ask for a file. key->receiver_key must be your own key. */
-bool ngcft_request(NGCFT *ft, Tox *tox, const Transfer_Key *key);
+/* Ask for a file. receiver_key must be your own key. */
+bool ngcft_request(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                   const uint8_t *receiver_key, const uint8_t *file_id);
 
 /* Answer an offer. You can do this later, for example after asking the user. */
-bool ngcft_answer(NGCFT *ft, Tox *tox, const Transfer_Key *key, bool accept);
+bool ngcft_answer(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                  const uint8_t *receiver_key, const uint8_t *file_id, bool accept);
 
 /* Stop a transfer, in any direction. */
-bool ngcft_stop(NGCFT *ft, Tox *tox, const Transfer_Key *key);
+bool ngcft_stop(NGCFT *ft, Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                const uint8_t *receiver_key, const uint8_t *file_id);
 
 /* ---- ngcft calls these ---- */
 
 /* A peer offers you a file. Call ngcft_answer(), now or later. */
-typedef void ngcft_on_offer_cb(const Transfer_Key *key, uint32_t kind, uint64_t file_size,
-                               const uint8_t *filename, size_t filename_size, void *user_data);
+typedef void ngcft_on_offer_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                               const uint8_t *receiver_key, const uint8_t *file_id,
+                               uint32_t kind, uint64_t file_size, const uint8_t *filename,
+                               size_t filename_length, void *user_data);
 
 /* A peer asks for a file. Call ngcft_offer() if you want to send it, and return true. */
-typedef bool ngcft_on_request_cb(const Transfer_Key *key, void *user_data);
+typedef bool ngcft_on_request_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                                 const uint8_t *receiver_key, const uint8_t *file_id,
+                                 void *user_data);
 
-/* Fill "data" with "size" bytes of the file, from "position". Return false if you can not.
+/* Fill "data" with "length" bytes of the file, from "position". Return false if you can not.
  * Then ngcft ends the transfer with END_REASON_NO_FILE. */
-typedef bool ngcft_on_read_cb(const Transfer_Key *key, uint64_t position, uint8_t *data,
-                              size_t size, void *user_data);
+typedef bool ngcft_on_read_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                              const uint8_t *receiver_key, const uint8_t *file_id,
+                              uint64_t position, uint8_t *data, size_t length, void *user_data);
 
 /* Write these bytes into the file at "position". It can start at 0 again, see section 6.
  * Return false if you can not write, for example because the disk is full. Then ngcft ends
  * the transfer with END_REASON_STOPPED. */
-typedef bool ngcft_on_write_cb(const Transfer_Key *key, uint64_t position, const uint8_t *data,
-                               size_t size, void *user_data);
+typedef bool ngcft_on_write_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                               const uint8_t *receiver_key, const uint8_t *file_id,
+                               uint64_t position, const uint8_t *data, size_t length,
+                               void *user_data);
 
 /* The transfer has ended. This is called exactly once for each transfer. */
-typedef void ngcft_on_ended_cb(const Transfer_Key *key, End_Reason reason, void *user_data);
+typedef void ngcft_on_ended_cb(Tox *tox, const uint8_t *group_id, const uint8_t *sender_key,
+                               const uint8_t *receiver_key, const uint8_t *file_id,
+                               End_Reason reason, void *user_data);
 ```
 
 ## 13. Packet reference
