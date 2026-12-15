@@ -734,6 +734,55 @@ static bool test_filename_broken_utf8(void)
     return true;
 }
 
+static uint8_t g_sent_packet[400];
+static size_t g_sent_size = 0;
+
+/* Takes the place of the receiver and keeps the raw packet. */
+static void keep_packet(Tox *tox, uint32_t g, uint32_t p,
+                        const uint8_t *data, size_t length, void *ud)
+{
+    (void)tox; (void)g; (void)p; (void)ud;
+
+    if (length <= sizeof(g_sent_packet))
+    {
+        memcpy(g_sent_packet, data, length);
+        g_sent_size = length;
+    }
+}
+
+/* Check the filename field that ngcft_start() really sends. */
+static bool test_sent_filename_field(void)
+{
+    U a, b;
+    setup(&a, &b, NULL);
+    mock_set_delivery(b.tox, keep_packet, NULL);
+    uint8_t id[32] = { 1 };
+    uint8_t expected[255] = { 'a', '_' };   /* the rest is null bytes */
+
+    /* 0xFF is broken UTF-8, and the name ends at the null byte */
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 100,
+                              (const uint8_t *)"a\xFF\0b", 4, NULL), "short name");
+    mock_pump();
+    T_ASSERT_INT_EQ(g_sent_size, 301, "INIT is always 301 bytes");
+    T_ASSERT_MEM_EQ(g_sent_packet + 46, expected, 255, "rest is null bytes");
+
+    memset(expected, 'x', sizeof(expected));
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 100, expected, 255, NULL),
+                  "longest name");
+    mock_pump();
+    T_ASSERT_INT_EQ(g_sent_size, 301, "INIT is always 301 bytes");
+    T_ASSERT_MEM_EQ(g_sent_packet + 46, expected, 255, "full field, no null byte");
+
+    memset(expected, 0, sizeof(expected));
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 32, 100, NULL, 0, NULL), "no name");
+    mock_pump();
+    T_ASSERT_INT_EQ(g_sent_size, 301, "INIT is always 301 bytes");
+    T_ASSERT_MEM_EQ(g_sent_packet + 46, expected, 255, "only null bytes");
+
+    teardown(&a, &b);
+    return true;
+}
+
 int main(void)
 {
     TEST_SUITE("ngcft unit / core behaviour");
@@ -755,6 +804,7 @@ int main(void)
     RUN_TEST(test_init_packet_layout);
     RUN_TEST(test_filename_null_bytes);
     RUN_TEST(test_filename_broken_utf8);
+    RUN_TEST(test_sent_filename_field);
     SUITE_END();
 
     return test_summary("ngcft unit");
