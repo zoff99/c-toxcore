@@ -254,28 +254,28 @@ static bool test_invalid_args(void)
 {
     U a, b;
     setup(&a, &b, NULL);
-    uint8_t id[4] = { 1, 2, 3, 4 };
+    uint8_t id[32] = { 1, 2, 3, 4 };
     uint8_t tf = 0;
 
-    T_ASSERT_FALSE(ngcft_start(NULL, a.tox, 0, 1, 1, id, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(NULL, a.tox, 0, 1, 1, id, sizeof(id), 100, &tf),
                    "start with NULL ft must fail");
-    T_ASSERT_FALSE(ngcft_start(a.ft, NULL, 0, 1, 1, id, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, NULL, 0, 1, 1, id, sizeof(id), 100, &tf),
                    "start with NULL tox must fail");
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, NULL, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, NULL, 32, 100, &tf),
                    "start with NULL file_id must fail");
     T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 65, 100, &tf),
                    "start with oversized file_id must fail");
     /* An empty file_id and a NULL out_transfer_id are both allowed. */
     T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 0, 100, &tf),
                   "start with empty file_id is accepted");
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100, NULL),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100, NULL),
                   "start with NULL out_transfer_id is accepted");
 
     /* Offline peer must be refused. */
     mock_set_connection(TOX_CONNECTION_NONE);
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100, &tf),
                    "start to offline peer must fail");
-    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, 4),
+    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 1, 1, id, sizeof(id)),
                    "request to offline peer must fail");
     mock_set_connection(TOX_CONNECTION_UDP);
 
@@ -293,9 +293,9 @@ static bool test_clean_transfer(void)
     setup(&a, &b, &opts);
     a.seed = 0x42;
 
-    uint8_t id[4] = { 0x42, 0xaa, 0xbb, 0xcc };
+    uint8_t id[32] = { 0x42, 0xaa, 0xbb, 0xcc };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 50000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 50000, &tf),
                   "start should succeed");
 
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000),
@@ -317,9 +317,9 @@ static bool test_request_flow(void)
     setup(&a, &b, &opts);
     a.seed = 0x77;
 
-    uint8_t id[4] = { 0x77, 1, 2, 3 };
+    uint8_t id[32] = { 0x77, 1, 2, 3 };
     /* b asks a for the file; a's request callback offers it. */
-    T_ASSERT_TRUE(ngcft_request(b.ft, b.tox, 0, 1, 1, id, 4),
+    T_ASSERT_TRUE(ngcft_request(b.ft, b.tox, 0, 1, 1, id, sizeof(id)),
                   "request should succeed");
 
     for (int i = 0; i < 200 && a.request_count == 0; i++)
@@ -334,7 +334,7 @@ static bool test_request_flow(void)
     T_ASSERT_INT_EQ(a.request_kind, 1, "request kind echoed");
 
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 30000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 30000, &tf),
                   "sender offers after request");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "request transfer completes");
     T_ASSERT_INT_EQ(b.recv_bytes, 30000, "receiver got all bytes");
@@ -352,9 +352,9 @@ static bool test_deny(void)
     b.accept = false;   /* receiver refuses */
     a.seed = 1;
 
-    uint8_t id[4] = { 1, 2, 3, 4 };
+    uint8_t id[32] = { 1, 2, 3, 4 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 10000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 10000, &tf),
                   "start should succeed");
     T_ASSERT_TRUE(pump_until(&a, &b, sender_ended, 8000), "deny should end sender");
     T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_DENIED, "sender sees DENIED");
@@ -371,9 +371,9 @@ static bool test_stop_local(void)
     setup(&a, &b, &opts);
     a.seed = 9;
 
-    uint8_t id[4] = { 9, 9, 9, 9 };
+    uint8_t id[32] = { 9, 9, 9, 9 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf),
                   "start should succeed");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "data should flow");
 
@@ -393,9 +393,9 @@ static bool test_stop_remote(void)
     setup(&a, &b, &opts);
     a.seed = 5;
 
-    uint8_t id[4] = { 5, 5, 5, 5 };
+    uint8_t id[32] = { 5, 5, 5, 5 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf),
                   "start should succeed");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "data should flow");
 
@@ -415,12 +415,12 @@ static bool test_tf_unique(void)
     setup(&a, &b, &opts);
     a.seed = 3;
 
-    uint8_t id1[4] = { 3, 1, 1, 1 };
-    uint8_t id2[4] = { 3, 2, 2, 2 };
+    uint8_t id1[32] = { 3, 1, 1, 1 };
+    uint8_t id2[32] = { 3, 2, 2, 2 };
     uint8_t tf1 = 0;
     uint8_t tf2 = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id1, 4, 20000, &tf1), "start 1");
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, 4, 20000, &tf2), "start 2");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id1, sizeof(id1), 20000, &tf1), "start 1");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 20000, &tf2), "start 2");
     T_ASSERT_TRUE(tf1 != tf2, "two transfers must get distinct ids");
 
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "both complete");
@@ -435,12 +435,12 @@ static bool test_file_id_echo(void)
     setup(&a, &b, &opts);
     a.seed = 0xAB;
 
-    uint8_t id[8] = { 0xAB, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 };
+    uint8_t id[32] = { 0xAB, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 8, 1000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 8000), "complete");
-    T_ASSERT_INT_EQ(b.file_id_size, 8, "file id size echoed");
-    T_ASSERT_MEM_EQ(b.file_id_seen, id, 8, "file id bytes echoed exactly");
+    T_ASSERT_INT_EQ(b.file_id_size, 32, "file id size echoed");
+    T_ASSERT_MEM_EQ(b.file_id_seen, id, sizeof(id), "file id bytes echoed exactly");
 
     teardown(&a, &b);
     return true;
@@ -482,9 +482,9 @@ static bool test_reentrant_callback(void)
     g_reentrant_tox = a.tox;
     ngcft_set_ended_cb(a.ft, reentrant_ended, NULL);
 
-    uint8_t id[4] = { 2, 2, 2, 2 };
+    uint8_t id[32] = { 2, 2, 2, 2 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, reentry_done, 8000), "complete");
     T_ASSERT_TRUE(g_reentrant_ok, "re-entrant ended callback ran");
 
@@ -516,12 +516,12 @@ static bool test_packet_handler(void)
  * pending and get the transfer ids 0 to 9. */
 static bool start_ten_offers(U *a)
 {
-    uint8_t file_id[4] = { 9, 9, 9, 9 };
+    uint8_t file_id[32] = { 9, 9, 9, 9 };
     uint8_t transfer_id = 0;
 
     for (int i = 0; i < 10; i++)
     {
-        bool ok = ngcft_start(a->ft, a->tox, 0, 1, 1, file_id, 4, 1000, &transfer_id);
+        bool ok = ngcft_start(a->ft, a->tox, 0, 1, 1, file_id, sizeof(file_id), 1000, &transfer_id);
 
         if (!ok)
         {

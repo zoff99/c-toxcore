@@ -472,11 +472,11 @@ static void mesh_teardown(void)
 static bool mesh_start(int from, int to, uint32_t seed, uint64_t size)
 {
     MeshPeer *a = &g_peers[from];
-    uint8_t id[4] = { (uint8_t)seed, 0xAA, 0xBB, 0xCC };
+    uint8_t id[32] = { (uint8_t)seed, 0xAA, 0xBB, 0xCC };
     uint8_t tf = 0;
 
     if (!ngcft_start(a->ft, a->tox, MESH_GROUP, g_peers[to].peer_id,
-                     1, id, 4, size, &tf))
+                     1, id, sizeof(id), size, &tf))
     {
         return false;
     }

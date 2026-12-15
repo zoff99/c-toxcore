@@ -151,7 +151,7 @@ static void *worker(void *arg)
     {
         seed = seed * 1103515245u + 12345u;
         unsigned pick = (seed >> 16) % 6u;
-        uint8_t id[4] = { FUZZ_SEED, (uint8_t)(seed & 0xff), 0, 0 };
+        uint8_t id[32] = { FUZZ_SEED, (uint8_t)(seed & 0xff), 0, 0 };
         uint8_t tf = 0;
 
         switch (pick)
@@ -161,7 +161,7 @@ static void *worker(void *arg)
                 /* Cap live transfers so memory stays bounded under TSan. */
                 if (atomic_fetch_add(&g_starts, 1) < 250)
                 {
-                    ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, 4, 4000, &tf);
+                    ngcft_start(p->ft_a, p->tox_a, 0, 1, 1, id, sizeof(id), 4000, &tf);
                 }
                 else
                 {
@@ -173,7 +173,7 @@ static void *worker(void *arg)
 
             case 1:
             {
-                ngcft_request(p->ft_b, p->tox_b, 0, 1, 1, id, 4);
+                ngcft_request(p->ft_b, p->tox_b, 0, 1, 1, id, sizeof(id));
                 break;
             }
 
@@ -312,9 +312,9 @@ static bool test_kill_from_callback_refused(void)
     ngcft_set_ended_cb(p.ft_a, kill_from_cb, NULL);
     ngcft_set_ended_cb(p.ft_b, noop_ended, NULL);
 
-    uint8_t id[4] = { 0x91, 1, 2, 3 };
+    uint8_t id[32] = { 0x91, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(p.ft_a, p.tox_a, 0, 1, 1, id, 4, 5000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(p.ft_a, p.tox_a, 0, 1, 1, id, sizeof(id), 5000, &tf), "start");
 
     bool ended = false;
 

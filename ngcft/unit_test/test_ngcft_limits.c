@@ -234,8 +234,8 @@ static bool test_many_concurrent(void)
 
     for (int i = 0; i < 12; i++)
     {
-        uint8_t id[4] = { 0x71, (uint8_t)i, 0, 0 };
-        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 30000, &tfs[i]),
+        uint8_t id[32] = { 0x71, (uint8_t)i, 0, 0 };
+        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 30000, &tfs[i]),
                       "start concurrent");
     }
 
@@ -266,9 +266,9 @@ static bool test_tf_wraparound(void)
     /* Start and finish 300 tiny transfers: tf is a u8 and must wrap safely. */
     for (int i = 0; i < 300; i++)
     {
-        uint8_t id[4] = { 0x72, (uint8_t)i, 0, 0 };
+        uint8_t id[32] = { 0x72, (uint8_t)i, 0, 0 };
         uint8_t tf = 0;
-        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 1000, &tf),
+        T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000, &tf),
                       "start tiny");
         a.ended_count = 0;
         b.ended_count = 0;
@@ -289,9 +289,9 @@ static bool test_sustained_window(void)
     mock_net_loss(10);
     mock_net_reorder(10);
 
-    uint8_t id[4] = { 0x73, 1, 2, 3 };
+    uint8_t id[32] = { 0x73, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 1000000, &tf), "start 1MB");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 1000000, &tf), "start 1MB");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 30000), "1MB completes");
     T_ASSERT_INT_EQ(b.recv_bytes, 1000000, "1MB received");
     T_ASSERT_TRUE(b.recv_ok, "1MB verifies");

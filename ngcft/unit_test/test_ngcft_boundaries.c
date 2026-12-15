@@ -226,10 +226,10 @@ static bool run_size(uint64_t size, uint32_t seed)
     setup(&a, &b, &opts);
     a.seed = seed;
 
-    uint8_t id[4] = { (uint8_t)seed, 1, 2, 3 };
+    uint8_t id[32] = { (uint8_t)seed, 1, 2, 3 };
     uint8_t tf = 0;
 
-    if (!ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, size, &tf))
+    if (!ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), size, &tf))
     {
         teardown(&a, &b);
         return false;
@@ -251,14 +251,14 @@ static bool test_size_zero_and_too_big(void)
     U a, b;
     setup(&a, &b, &opts);
     a.seed = 0x10;
-    uint8_t id[4] = { 0x10, 1, 2, 3 };
+    uint8_t id[32] = { 0x10, 1, 2, 3 };
     uint8_t tf = 0;
 
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 0, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 0, &tf),
                    "zero-size file refused");
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4,
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id),
                    NGCFT_MAX_FILE_SIZE + 1, &tf), "oversized file refused");
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4,
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id),
                   NGCFT_MAX_FILE_SIZE, &tf), "max-size file accepted");
 
     teardown(&a, &b);
@@ -338,9 +338,9 @@ static bool test_option_clamping(void)
     setup(&a, &b, &opts);
     a.seed = 0x66;
 
-    uint8_t id[4] = { 0x66, 1, 2, 3 };
+    uint8_t id[32] = { 0x66, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100000, &tf),
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100000, &tf),
                   "start with clamped window");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 10000), "completes with big window");
     T_ASSERT_TRUE(b.recv_ok, "data verifies with clamped window");
@@ -355,18 +355,18 @@ static bool test_unknown_peer_and_group(void)
     U a, b;
     setup(&a, &b, &opts);
     a.seed = 1;
-    uint8_t id[4] = { 1, 2, 3, 4 };
+    uint8_t id[32] = { 1, 2, 3, 4 };
     uint8_t tf = 0;
 
     /* peer_id 1 is the only valid one in the mock; others are refused. */
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 2, 1, id, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 2, 1, id, sizeof(id), 100, &tf),
                    "start to unknown peer refused");
-    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 2, 1, id, 4),
+    T_ASSERT_FALSE(ngcft_request(a.ft, a.tox, 0, 2, 1, id, sizeof(id)),
                    "request to unknown peer refused");
 
     /* group gone -> refused. */
     mock_set_group_present(false);
-    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 100, &tf),
+    T_ASSERT_FALSE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 100, &tf),
                    "start with group gone refused");
     mock_set_group_present(true);
 

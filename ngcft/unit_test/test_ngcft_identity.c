@@ -227,9 +227,9 @@ static bool test_identity_epoch_flip(void)
     setup(&a, &b, &opts);
     a.seed = 0x21;
 
-    uint8_t id[4] = { 0x21, 1, 2, 3 };
+    uint8_t id[32] = { 0x21, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
     uint64_t pulled_frozen = a.pulled;
@@ -255,9 +255,9 @@ static bool test_peer_gone(void)
     setup(&a, &b, &opts);
     a.seed = 0x22;
 
-    uint8_t id[4] = { 0x22, 1, 2, 3 };
+    uint8_t id[32] = { 0x22, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
 
     mock_set_peer_present(false);
@@ -276,9 +276,9 @@ static bool test_group_gone(void)
     setup(&a, &b, &opts);
     a.seed = 0x23;
 
-    uint8_t id[4] = { 0x23, 1, 2, 3 };
+    uint8_t id[32] = { 0x23, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
 
     mock_set_group_present(false);
@@ -297,9 +297,9 @@ static bool test_new_transfer_after_replacement(void)
     setup(&a, &b, &opts);
     a.seed = 0x24;
 
-    uint8_t id[4] = { 0x24, 1, 2, 3 };
+    uint8_t id[32] = { 0x24, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 5000000, &tf), "start old");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 5000000, &tf), "start old");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
 
@@ -311,9 +311,9 @@ static bool test_new_transfer_after_replacement(void)
     a.ended_count = 0;
     b.ended_count = 0;
     a.seed = 0x25;
-    uint8_t id2[4] = { 0x25, 1, 2, 3 };
+    uint8_t id2[32] = { 0x25, 1, 2, 3 };
     uint8_t tf2 = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, 4, 60000, &tf2), "start new");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id2, sizeof(id2), 60000, &tf2), "start new");
     T_ASSERT_TRUE(pump_until(&a, &b, both_ended, 10000), "new completes");
     T_ASSERT_INT_EQ(a.last_reason, NGCFT_END_COMPLETED, "new COMPLETED");
     T_ASSERT_INT_EQ(b.recv_bytes, 60000, "new got all bytes");
@@ -332,9 +332,9 @@ static bool test_receive_drops_on_mismatch(void)
     setup(&a, &b, &opts);
     a.seed = 0x26;
 
-    uint8_t id[4] = { 0x26, 1, 2, 3 };
+    uint8_t id[32] = { 0x26, 1, 2, 3 };
     uint8_t tf = 0;
-    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, 4, 200000, &tf), "start");
+    T_ASSERT_TRUE(ngcft_start(a.ft, a.tox, 0, 1, 1, id, sizeof(id), 200000, &tf), "start");
     T_ASSERT_TRUE(pump_until(&a, &b, recv_flowing, 8000), "flowing");
     uint64_t frozen = b.recv_bytes;
 
