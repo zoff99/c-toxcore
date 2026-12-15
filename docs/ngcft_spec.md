@@ -419,7 +419,8 @@ after that. **INIT always starts at byte 0. Only RESUME continues in the middle.
 
 **INIT_ACK arrives:** check the version (see section 3). Then go to SENDING and start at its `position`:
 `acked` = `next` = `position`, empty the list of un-acked chunks, `window` = 2,
-`rto` = 1000 ms, no `srtt`. Do this in SENDING too. If the position is already `file_size`,
+`rto` = 1000 ms, no `srtt`. Do this in SENDING too. If `position` is not valid (see section
+4), ignore it. If the position is already `file_size`,
 you have nothing to send: wait for END.
 
 **RESUME arrives:** go to PAUSED and send RESUME back. The receiver answers with INIT_ACK. In
@@ -435,10 +436,11 @@ OFFERED ignore it.
 | unknown transfer key, you have the file and want to send it | start a new transfer: OFFERED, send INIT |
 | unknown transfer key, anything else | send END(NO_FILE) |
 
-**DATA_ACK arrives** (only in SENDING). If `position` is smaller than `acked` or bigger
-than `next`, ignore it. Otherwise:
+**DATA_ACK arrives** (only in SENDING). If `position` is smaller than `acked`, or more than
+32 * 1336 bigger than `acked`, ignore it. Otherwise:
 
 ```text
+ 0. if position > next: next = position
  1. remove from the list: all chunks before position, and all chunks with their bit set
  2. acked = position
  3. for each removed chunk that was sent only once:
@@ -470,6 +472,10 @@ than `next`, ignore it. Otherwise:
        and next - acked < 32 * 1336:
          send the chunk at next, add it to the list, next = next + size of the chunk
 ```
+
+**Why can `position` be bigger than `next`?** Both sides can send RESUME at the same time. Then
+INIT_ACK comes twice, and the second one sets you back. But the receiver already has some
+chunks from before. Without step 0 you would ignore all its answers for 30 seconds.
 
 Progress means that `acked` got bigger. For the 5 minute limit it must get bigger than it
 **ever** was. Otherwise a bad peer could start from 0 again and again, forever.
