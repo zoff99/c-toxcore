@@ -804,7 +804,7 @@ int main(void)
     a.answer_requests = true;
     a.answer_size = 120000ULL;
 
-    uint8_t file_id[4] = { 0xBB, 0x07, 0x08, 0x09 };
+    uint8_t file_id[32] = { 0xBB, 0x07, 0x08, 0x09 };
     bool ok = ngcft_request(b.ft, b.tox, b.group, b.other_peer_id,
                             7, file_id, sizeof(file_id));
     dbg(2, "[2] ngcft_request: kind=7 ok=%d\n", (int)ok);

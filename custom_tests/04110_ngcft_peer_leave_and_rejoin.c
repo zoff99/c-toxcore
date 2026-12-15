@@ -872,7 +872,7 @@ int main(void)
         b.group, b.self_peer_id, b.other_peer_id);
 
     /* ----------- transfer, then the receiver leaves ----------- */
-    uint8_t id_old[4] = { 0x5A, 0x01, 0x02, 0x03 };
+    uint8_t id_old[32] = { 0x5A, 0x01, 0x02, 0x03 };
     uint8_t tf_old = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, id_old, sizeof(id_old),
                              5000000ULL, 5151u, &tf_old),
@@ -936,7 +936,7 @@ int main(void)
                   "FAIL: old transfer received data after rejoin");
 
     /* ----------- a NEW transfer to the rejoined peer must work ----------- */
-    uint8_t id_new[4] = { 0x5B, 0x04, 0x05, 0x06 };
+    uint8_t id_new[32] = { 0x5B, 0x04, 0x05, 0x06 };
     uint8_t tf_new = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, id_new, sizeof(id_new),
                              150000ULL, 5252u, &tf_new),

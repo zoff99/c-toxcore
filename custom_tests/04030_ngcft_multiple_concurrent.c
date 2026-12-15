@@ -857,9 +857,9 @@ int main(void)
         b.group, b.self_peer_id, b.other_peer_id);
 
     /* ----------- three concurrent transfers ----------- */
-    uint8_t id1[4] = { 0x31, 0x01, 0x01, 0x01 };
-    uint8_t id2[4] = { 0x32, 0x02, 0x02, 0x02 };
-    uint8_t id3[4] = { 0x33, 0x03, 0x03, 0x03 };
+    uint8_t id1[32] = { 0x31, 0x01, 0x01, 0x01 };
+    uint8_t id2[32] = { 0x32, 0x02, 0x02, 0x02 };
+    uint8_t id3[32] = { 0x33, 0x03, 0x03, 0x03 };
     uint8_t tf1 = 0;
     uint8_t tf2 = 0;
     uint8_t tf3 = 0;

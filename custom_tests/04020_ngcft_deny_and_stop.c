@@ -834,7 +834,7 @@ int main(void)
 
     /* ----------- part 1: receiver denies the offer ----------- */
     b.deny_next = true;
-    uint8_t id1[4] = { 0xCC, 0x01, 0x02, 0x03 };
+    uint8_t id1[32] = { 0xCC, 0x01, 0x02, 0x03 };
     uint8_t tf1 = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, id1, sizeof(id1),
                              1000ULL, 1111u, &tf1),
@@ -851,7 +851,7 @@ int main(void)
     dbg(2, "PASS part 1: DENIED propagated correctly\n");
 
     /* ----------- part 2: sender stops a running transfer ----------- */
-    uint8_t id2[4] = { 0xDD, 0x04, 0x05, 0x06 };
+    uint8_t id2[32] = { 0xDD, 0x04, 0x05, 0x06 };
     uint8_t tf2 = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, id2, sizeof(id2),
                              5000000ULL, 2222u, &tf2),

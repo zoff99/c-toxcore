@@ -827,7 +827,7 @@ int main(void)
         b.group, b.self_peer_id, b.other_peer_id);
 
     /* ----------- start a big transfer, let data flow ----------- */
-    uint8_t file_id[4] = { 0x44, 0x01, 0x02, 0x03 };
+    uint8_t file_id[32] = { 0x44, 0x01, 0x02, 0x03 };
     uint8_t tf = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, file_id, sizeof(file_id),
                              5000000ULL, 4444u, &tf),
@@ -855,7 +855,7 @@ int main(void)
     dbg(2, "sender ended with PEER_LOST as expected\n");
 
     /* ----------- API calls against the deleted group ----------- */
-    uint8_t idx[4] = { 0xEE, 0x09, 0x09, 0x09 };
+    uint8_t idx[32] = { 0xEE, 0x09, 0x09, 0x09 };
     uint8_t tfx = 0;
     bool ok_start = ngcft_start(b.ft, b.tox, b.group, b.other_peer_id,
                                 1, idx, sizeof(idx), 1000ULL, &tfx);

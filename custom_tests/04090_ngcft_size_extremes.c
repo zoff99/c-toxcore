@@ -843,11 +843,11 @@ int main(void)
         b.group, b.self_peer_id, b.other_peer_id);
 
     /* ----------- invalid arguments must be refused ----------- */
-    uint8_t id[4] = { 0x99, 0x01, 0x02, 0x03 };
+    uint8_t id[32] = { 0x99, 0x01, 0x02, 0x03 };
     uint8_t tfx = 0;
 
     bool r_null = ngcft_start(a.ft, a.tox, a.group, a.other_peer_id,
-                              1, NULL, 4, 1000ULL, &tfx);
+                              1, NULL, 32, 1000ULL, &tfx);
     dbg(2, "[1] ngcft_start NULL id: ok=%d (expected 0)\n", (int)r_null);
     CHECK_OR_FAIL(!r_null, "FAIL: NULL file id accepted");
 
@@ -862,7 +862,7 @@ int main(void)
     CHECK_OR_FAIL(!r_huge, "FAIL: oversized file accepted");
 
     bool r_req_null = ngcft_request(a.ft, a.tox, a.group, a.other_peer_id,
-                                    1, NULL, 4);
+                                    1, NULL, 32);
     dbg(2, "[1] ngcft_request NULL id: ok=%d (expected 0)\n", (int)r_req_null);
     CHECK_OR_FAIL(!r_req_null, "FAIL: request with NULL id accepted");
 

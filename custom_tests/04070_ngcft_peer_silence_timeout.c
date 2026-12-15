@@ -819,7 +819,7 @@ int main(void)
         b.group, b.self_peer_id, b.other_peer_id);
 
     /* ----------- transfer, then receiver goes silent ----------- */
-    uint8_t file_id[4] = { 0x77, 0x01, 0x02, 0x03 };
+    uint8_t file_id[32] = { 0x77, 0x01, 0x02, 0x03 };
     uint8_t tf = 0;
     CHECK_OR_FAIL(start_send(&a, a.other_peer_id, 1, file_id, sizeof(file_id),
                              5000000ULL, 8888u, &tf),
