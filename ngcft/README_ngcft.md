@@ -177,17 +177,20 @@ transfer stays dead even for the same public key, a new one works).
 
 ## Wire protocol
 
-First byte = packet id (compatible with ft1 for 0x88..0x8C; 0xB0/0xB1 are new):
+First byte = packet id (0x88..0x8C come from ft1; 0xB0..0xB2 are new):
 
 | id | packet | payload | channel |
 |---|---|---|---|
 | 0x88 | REQUEST | kind u32 + file_id (32 bytes) | lossless |
-| 0x89 | INIT | kind u32 + size u64 + tf u8 + file_id (32 bytes) | lossless |
 | 0x8A | INIT_ACK | tf u8 | lossless |
 | 0x8B | DATA | tf u8 + seq u16 + <=496 bytes | lossy |
 | 0x8C | DATA_ACK | tf u8 + up to 3 seq u16 | lossy |
 | 0xB0 | STOP | tf u8 + reason u8 | lossless |
 | 0xB1 | INIT_DENY | tf u8 | lossless |
+| 0xB2 | INIT | kind u32 + size u64 + tf u8 + file_id (32 bytes) | lossless |
+
+0x89 was the INIT of ft1. ngcft ignores it, so it cannot exchange files
+with ft1 clients any more.
 
 Do not use 0x8D..0x91, 0xA0 or 0xA6 for new packets: solanaceae_ngc_ft1
 already uses them (0x8D = FT1_MESSAGE, 0x8E = FT1_HAVE, ...).

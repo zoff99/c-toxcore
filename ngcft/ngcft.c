@@ -65,16 +65,17 @@ static uint64_t ngcft_current_time_monotonic(void)
 /* ================================================================== */
 
 /* Wire packet ids (first byte of every custom packet). 0x88..0x8C are
- * compatible with Green-Sky/tox_ngc_ft1. 0xB0/0xB1 are new here.
+ * compatible with Green-Sky/tox_ngc_ft1. 0xB0..0xB2 are new here.
+ * 0x89 was the INIT of tox_ngc_ft1. ngcft ignores it and uses 0xB2.
  * Do NOT use 0x8D..0x91, 0xA0 or 0xA6 for new packets: solanaceae_ngc_ft1
  * already uses them (0x8D = FT1_MESSAGE, 0x8E = FT1_HAVE, ...). */
 #define NGCFT_PKT_REQUEST    0x88
-#define NGCFT_PKT_INIT       0x89
 #define NGCFT_PKT_INIT_ACK   0x8A
 #define NGCFT_PKT_DATA       0x8B
 #define NGCFT_PKT_DATA_ACK   0x8C
 #define NGCFT_PKT_STOP       0xB0
 #define NGCFT_PKT_INIT_DENY  0xB1
+#define NGCFT_PKT_INIT       0xB2
 
 /* Public Tox custom packet size cap (from tox.h of the fork). */
 #define NGCFT_MAX_PACKET 1373
@@ -2287,7 +2288,9 @@ bool ngcft_set_packet_handler(NGCFT *ft, uint8_t packet_id,
     bool is_ft1_id = packet_id >= NGCFT_PKT_REQUEST && packet_id <= NGCFT_PKT_DATA_ACK;
 
     /* ids that only exist in ngcft */
-    bool is_ngcft_id = packet_id == NGCFT_PKT_STOP || packet_id == NGCFT_PKT_INIT_DENY;
+    bool is_ngcft_id = packet_id == NGCFT_PKT_STOP
+                       || packet_id == NGCFT_PKT_INIT_DENY
+                       || packet_id == NGCFT_PKT_INIT;
 
     if (packet_id == 0x00 || is_ft1_id || is_ngcft_id)
     {

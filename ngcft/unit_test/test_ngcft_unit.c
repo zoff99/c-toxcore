@@ -580,6 +580,7 @@ static bool test_reserved_ids(void)
     T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0x8C, on_packet, &a), "0x8C reserved");
     T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0xB0, on_packet, &a), "0xB0 reserved");
     T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0xB1, on_packet, &a), "0xB1 reserved");
+    T_ASSERT_TRUE(!ngcft_set_packet_handler(a.ft, 0xB2, on_packet, &a), "0xB2 reserved");
     T_ASSERT_TRUE(ngcft_set_packet_handler(a.ft, 0x8D, on_packet, &a), "0x8D free");
     T_ASSERT_TRUE(ngcft_set_packet_handler(a.ft, 0x8E, on_packet, &a), "0x8E free");
 
