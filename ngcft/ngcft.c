@@ -81,9 +81,11 @@
 /* Times in milliseconds. */
 #define NGCFT_TIME_LIMIT       (5 * 60 * 1000)   /* no progress: the transfer ends */
 #define NGCFT_KEEP_ENDED       (6 * 60 * 1000)   /* must be longer than NGCFT_TIME_LIMIT */
+#define NGCFT_STALL_TIME       (30 * 1000)       /* no progress: ask with RESUME */
 #define NGCFT_FIRST_REPEAT     (5 * 1000)        /* repeat a packet after 5, 10, 20, 30, 30 s */
 #define NGCFT_MAX_REPEAT       (30 * 1000)
 #define NGCFT_SLEEP_TIME       (5 * 1000)        /* no ngcft_iterate() for this time: we slept */
+#define NGCFT_FIRST_RTO        1000              /* send a chunk again after this time */
 
 /* The 4 IDs of a transfer. The app never sees this struct. */
 typedef struct NGCFT_Key
@@ -98,6 +100,7 @@ typedef enum NGCFT_State
 {
     /* We are the sender. */
     NGCFT_STATE_OFFERED,      /* sends INIT, waits for INIT_ACK */
+    NGCFT_STATE_SENDING,      /* sends DATA */
     /* We are the receiver. */
     NGCFT_STATE_DECIDING,     /* waits for ngcft_answer() */
     NGCFT_STATE_RECEIVING,    /* gets DATA */
@@ -105,6 +108,16 @@ typedef enum NGCFT_State
     NGCFT_STATE_ENDED,        /* sends END, waits for END_ACK */
     NGCFT_STATE_OVER          /* only waits until the app was told, then it is freed */
 } NGCFT_State;
+
+/* A chunk that was sent, but the peer did not confirm it yet. */
+typedef struct NGCFT_Sent_Chunk
+{
+    bool used;
+    uint64_t position;
+    uint64_t sent_time;
+    bool sent_again;          /* then we can not measure the round trip time */
+    bool must_send;
+} NGCFT_Sent_Chunk;
 
 typedef struct NGCFT_Transfer
 {
@@ -133,9 +146,17 @@ typedef struct NGCFT_Transfer
     /* Times. */
     uint64_t last_progress;          /* for the 5 minute limit */
     uint64_t ended_time;
+    uint64_t last_move;              /* for the 30 second limit */
     uint64_t repeat_time;            /* send INIT, REQUEST, RESUME or END again at this time */
     uint64_t repeat_gap;
     bool peer_was_there;
+
+    /* Only for the sender. */
+    uint64_t acked;                  /* the receiver has all bytes before this position */
+    uint64_t next_position;          /* the next new chunk */
+    uint32_t window;                 /* how many chunks can be on the way */
+    uint32_t rto;                    /* send a chunk again after this time */
+    NGCFT_Sent_Chunk sent[NGCFT_MAX_WINDOW];
 
     /* Only for the receiver. */
     uint64_t position;               /* the app has all bytes before this position */
@@ -884,6 +905,27 @@ static bool ngcft_sender_is_ok(const NGCFT_Packet *packet, const NGCFT_Key *key)
     }
 }
 
+/* Find the transfer of a DATA or DATA_ACK packet. Both checks are needed:
+ * what Tox says about the sender, and the fingerprint. Never use only one. */
+static NGCFT_Transfer *ngcft_find_fingerprint(NGCFT *ft, const NGCFT_Packet *packet)
+{
+    for (NGCFT_Transfer *t = ft->transfers; t != NULL; t = t->next)
+    {
+        if (t->state == NGCFT_STATE_OVER)
+        {
+            continue;
+        }
+
+        if (ngcft_sender_is_ok(packet, &t->key)
+            && memcmp(packet->data + 1, t->fingerprint, NGCFT_FINGERPRINT_SIZE) == 0)
+        {
+            return t;
+        }
+    }
+
+    return NULL;
+}
+
 /* We can not go on with this packet. End the transfer if we have one,
  * otherwise only tell the peer. */
 static void ngcft_refuse(NGCFT_Transfer *t, NGCFT_End_Reason reason, NGCFT_Reply *reply,
@@ -971,6 +1013,46 @@ static void ngcft_handle_init(NGCFT *ft, NGCFT_Transfer *t, const NGCFT_Key *key
     t->tell_offer = true;
 }
 
+static void ngcft_handle_init_ack(NGCFT_Transfer *t, const uint8_t *data, NGCFT_Reply *reply,
+                                  uint64_t now)
+{
+    uint8_t version = data[129];
+    uint64_t position = ngcft_get_number(data + 130, 8);
+
+    if (t == NULL)
+    {
+        ngcft_refuse(NULL, NGCFT_END_REASON_UNKNOWN_TRANSFER, reply, now);
+        return;
+    }
+
+    if (t->state != NGCFT_STATE_OFFERED && t->state != NGCFT_STATE_SENDING)
+    {
+        return;
+    }
+
+    if (version < NGCFT_VERSION_MIN || version > NGCFT_VERSION)
+    {
+        ngcft_end_transfer(t, NGCFT_END_REASON_WRONG_VERSION, now);
+        return;
+    }
+
+    if (position > t->file_size
+        || (position % NGCFT_CHUNK_SIZE != 0 && position != t->file_size))
+    {
+        return;
+    }
+
+    /* Start at this position, with nothing on the way. */
+    t->state = NGCFT_STATE_SENDING;
+    t->version = version;
+    t->acked = position;
+    t->next_position = position;
+    t->last_move = now;
+    t->window = 2;
+    t->rto = NGCFT_FIRST_RTO;
+    memset(t->sent, 0, sizeof(t->sent));
+}
+
 /* Returns what must be sent back directly. */
 static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NGCFT_Key *key,
                                        uint64_t now)
@@ -980,6 +1062,7 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
 
     if (data[0] == NGCFT_PACKET_DATA || data[0] == NGCFT_PACKET_DATA_ACK)
     {
+        ngcft_find_fingerprint(ft, packet);   /* not used yet */
         return reply;
     }
 
@@ -998,6 +1081,12 @@ static NGCFT_Reply ngcft_handle_packet(NGCFT *ft, const NGCFT_Packet *packet, NG
         case NGCFT_PACKET_INIT:
         {
             ngcft_handle_init(ft, t, key, data, &reply, now);
+            break;
+        }
+
+        case NGCFT_PACKET_INIT_ACK:
+        {
+            ngcft_handle_init_ack(t, data, &reply, now);
             break;
         }
 
@@ -1320,6 +1409,181 @@ static void ngcft_send_state(NGCFT *ft, const Tox *tox, uint64_t number, uint64_
     pthread_mutex_unlock(&ft->lock);
 }
 
+/* Can we send a chunk that was never sent before? Call with the lock. */
+static bool ngcft_can_send_new_chunk(const NGCFT_Transfer *t)
+{
+    uint32_t on_the_way = 0;
+
+    for (int i = 0; i < NGCFT_MAX_WINDOW; i++)
+    {
+        if (t->sent[i].used)
+        {
+            on_the_way++;
+        }
+    }
+
+    /* The second line makes sure that the receiver needs at most 32 buffers,
+     * and that each chunk has its own place in t->sent. */
+    return t->next_position < t->file_size
+           && t->next_position - t->acked < NGCFT_MAX_WINDOW * NGCFT_CHUNK_SIZE
+           && on_the_way < t->window;
+}
+
+/* Mark all chunks that are on the way for too long. They must be sent again. */
+static void ngcft_find_lost_chunks(NGCFT *ft, uint64_t number, uint64_t now)
+{
+    NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+    if (t == NULL)
+    {
+        return;
+    }
+
+    bool is_lost = false;
+
+    for (int i = 0; i < NGCFT_MAX_WINDOW; i++)
+    {
+        if (t->state == NGCFT_STATE_SENDING && t->sent[i].used
+            && now - t->sent[i].sent_time > t->rto)
+        {
+            t->sent[i].must_send = true;
+            t->sent[i].sent_again = true;
+            is_lost = true;
+        }
+    }
+
+    if (is_lost)
+    {
+        /* Maybe the connection is too slow: send less at once. */
+        t->window = t->window / 2;
+
+        if (t->window < 2)
+        {
+            t->window = 2;
+        }
+    }
+
+    pthread_mutex_unlock(&ft->lock);
+}
+
+/* Choose the next chunk to send: first the lost ones, then a new one. Returns
+ * NULL if there is nothing to send now. Call with the lock. */
+static NGCFT_Sent_Chunk *ngcft_next_chunk(NGCFT_Transfer *t)
+{
+    for (int i = 0; i < NGCFT_MAX_WINDOW; i++)
+    {
+        if (t->sent[i].used && t->sent[i].must_send)
+        {
+            return &t->sent[i];
+        }
+    }
+
+    if (!ngcft_can_send_new_chunk(t))
+    {
+        return NULL;
+    }
+
+    NGCFT_Sent_Chunk *chunk =
+        &t->sent[t->next_position / NGCFT_CHUNK_SIZE % NGCFT_MAX_WINDOW];
+    chunk->used = true;
+    chunk->position = t->next_position;
+    chunk->sent_again = false;
+
+    if (t->file_size - t->next_position > NGCFT_CHUNK_SIZE)
+    {
+        t->next_position += NGCFT_CHUNK_SIZE;
+    }
+    else
+    {
+        t->next_position = t->file_size;
+    }
+
+    return chunk;
+}
+
+/* Get bytes from the app and send them as DATA. */
+static void ngcft_send_chunks(NGCFT *ft, Tox *tox, uint64_t number)
+{
+    ngcft_find_lost_chunks(ft, number, ngcft_clock_ms());
+
+    while (true)
+    {
+        NGCFT_Transfer *t = ngcft_lock_transfer(ft, number);
+
+        if (t == NULL)
+        {
+            return;
+        }
+
+        NGCFT_Sent_Chunk *chunk = NULL;
+
+        if (t->state == NGCFT_STATE_SENDING)
+        {
+            chunk = ngcft_next_chunk(t);
+        }
+
+        if (chunk == NULL)
+        {
+            pthread_mutex_unlock(&ft->lock);
+            return;
+        }
+
+        chunk->must_send = false;
+        chunk->sent_time = ngcft_clock_ms();
+
+        NGCFT_Key key = t->key;
+        uint64_t position = chunk->position;
+        size_t length = NGCFT_CHUNK_SIZE;
+
+        if (t->file_size - position < NGCFT_CHUNK_SIZE)
+        {
+            length = (size_t)(t->file_size - position);
+        }
+
+        uint8_t packet[NGCFT_DATA_HEADER_SIZE + NGCFT_CHUNK_SIZE] = { 0 };
+        packet[0] = NGCFT_PACKET_DATA;
+        memcpy(packet + 1, t->fingerprint, NGCFT_FINGERPRINT_SIZE);
+        ngcft_put_number(packet + 17, position, 8);
+        ngcft_on_read_cb *callback = ft->on_read;
+        void *user_data = ft->on_read_data;
+        pthread_mutex_unlock(&ft->lock);
+
+        bool is_read = false;
+
+        if (callback != NULL)
+        {
+            is_read = callback(tox, key.group_id, key.sender_key, key.receiver_key, key.file_id,
+                               position, packet + NGCFT_DATA_HEADER_SIZE, length, user_data);
+        }
+
+        t = ngcft_lock_transfer(ft, number);
+
+        if (t == NULL)
+        {
+            return;
+        }
+
+        /* Was it stopped while the callback was running? */
+        bool is_sending = t->state == NGCFT_STATE_SENDING;
+
+        if (is_sending && !is_read)
+        {
+            ngcft_end_transfer(t, NGCFT_END_REASON_NO_FILE, ngcft_clock_ms());
+            is_sending = false;
+        }
+
+        pthread_mutex_unlock(&ft->lock);
+
+        if (!is_sending)
+        {
+            return;
+        }
+
+        /* If Tox can not send it, it counts as lost and is sent again later. */
+        ngcft_send(tox, &key, true, false, packet, NGCFT_DATA_HEADER_SIZE + length);
+    }
+}
+
 /* Do everything for one transfer. */
 static void ngcft_iterate_transfer(NGCFT *ft, Tox *tox, uint64_t number, const NGCFT_Key *key,
                                    bool i_am_sender, bool we_slept)
@@ -1334,6 +1598,7 @@ static void ngcft_iterate_transfer(NGCFT *ft, Tox *tox, uint64_t number, const N
 
     if (can_send)
     {
+        ngcft_send_chunks(ft, tox, number);
         ngcft_send_state(ft, tox, number, ngcft_clock_ms());
     }
 
@@ -1605,6 +1870,7 @@ bool ngcft_answer(NGCFT *ft, const uint8_t *group_id, const uint8_t *sender_key,
         t->state = NGCFT_STATE_RECEIVING;
         t->position = 0;
         t->send_init_ack = true;
+        t->last_move = now;
         ngcft_start_repeat(t, now);
     }
 
