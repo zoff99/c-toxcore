@@ -4,7 +4,8 @@
 > version 1, which is described in the older versions of this file in git.
 
 Send a file from one peer to **one** other peer in a Tox NGC group. If one of them
-goes away and comes back, the transfer **continues where it stopped**.
+goes away and comes back within 5 minutes, the transfer **continues where it stopped**.
+Nothing is saved on disk: when the Tox client restarts, all its transfers are gone.
 
 This page is all you need to write a compatible client.
 
@@ -22,7 +23,7 @@ This page is all you need to write a compatible client.
      |                                               |
      |      X  one side leaves, and comes back  X    |
      |                                               |
-     |-------------- INIT (the same again) --------->|
+     |-------------- RESUME ------------------------>|  "do you still know this transfer?"
      |<------------- INIT_ACK position 2448 ---------|  "go on at byte 2448"
      |-------------- DATA position 2448 ------------>|
      |                     ...                       |
@@ -81,6 +82,8 @@ bytes together. Every packet contains them, and both sides store them:
 | `MAX_WINDOW` | 32 | most chunks on the way at once |
 | `FILENAME_SIZE` | 255 | the filename field always has exactly this size |
 | `MAX_TRANSFERS` | 64 | open transfers with one peer. More offers: send END 2. |
+| `TIME_LIMIT` | 5 minutes | no progress for this time: the transfer ends |
+| `KEEP_ENDED` | 6 minutes | how long you remember an ended transfer at most |
 
 Why 1224:
 
@@ -103,6 +106,7 @@ Why 1224:
 | `0xC4` | DATA_ACK | receiver | **lossy** | 141 | `position` u64, `chunk_bits` u32 |
 | `0xC5` | END_ACK | both | lossless | 129 | nothing |
 | `0xC6` | END | both | lossless | 130 | `reason` u8 |
+| `0xC7` | RESUME | both | lossless | 129 | nothing |
 
 **Every** transfer ends with END, also when it was successful. The other side always answers
 with END_ACK. "END 2" in this text means END with `reason` = 2.
@@ -119,7 +123,7 @@ app. It never identifies a transfer.
       +------+----------------+-----------------+-----------------+----------------+
 ```
 
-REQUEST and END_ACK are only this header.
+REQUEST, END_ACK and RESUME are only this header.
 
 ### What follows after the header
 
@@ -190,8 +194,9 @@ is always 0, because the chunk at `position` is the first one that is missing.
 | 2 | the user does not want it |
 | 3 | I do not have this file, or I can not read it any more |
 | 4 | the hash or the file size is wrong |
-| 5 | too old, nothing happened for 7 days |
-| 6 to 127 | reserved, treat like 1 |
+| 5 | too old, no progress for 5 minutes |
+| 6 | I do not know this transfer (my client was restarted) |
+| 7 to 127 | reserved, treat like 1 |
 | 128 to 255 | for your app |
 
 ### The filename field
@@ -237,8 +242,12 @@ Do these checks first, in this order. If one fails, **ignore the packet**:
  4. The peer has the right role:
        REQUEST, INIT_ACK, DATA_ACK    must come from receiver_key
        INIT, DATA                     must come from sender_key
-       END, END_ACK                   from any of the two
- 5. You know this transfer key. Only REQUEST, INIT and END may have an unknown one.
+       END, END_ACK, RESUME           from any of the two
+ 5. You know this transfer key. If not:
+       REQUEST, INIT                  can start a new transfer
+       RESUME, INIT_ACK               answer with END 6
+       END                            answer with END_ACK
+       DATA, DATA_ACK, END_ACK        ignore
 ```
 
 Check 3 makes it impossible for another group member to disturb a transfer: Tox has
@@ -254,43 +263,46 @@ Other things to check:
 ## 5. The sender
 
 ```text
-            send INIT
-                |
-                v
-          +-----------+   INIT_ACK position    +-----------+
-          |  OFFERED  |----------------------->|  SENDING  |
-          +-----------+                        +-----------+
-                ^                                    |
-                |     peer is away, or               |
-                +------------------------------------+
-                      30 s without progress
-
- In both states:
+   send INIT
+       |
+       v
+ +-----------+  INIT_ACK position  +-----------+   peer is away, or     +-----------+
+ |  OFFERED  |-------------------->|  SENDING  |----------------------->|  PAUSED   |
+ +-----------+                     +-----------+  30 s without progress +-----------+
+                                         ^                                    |
+                                         |     INIT_ACK position              |
+                                         +------------------------------------+
+                                                                     (send RESUME)
+ In all states:
    got END                         ---> end, the reason tells why (0 = complete)
    the user stops it               ---> end with END 1
    the file can not be read        ---> end with END 3
-   7 days without progress         ---> end with END 5
+   5 minutes without progress      ---> end with END 5
 
  How to end a transfer: see section 7.
 ```
 
-"Away" is the same as "not started yet": the sender simply offers the file again, and the
-receiver answers where to go on.
+**INIT** means "I offer you a file", and the receiver asks its user. **RESUME** means "let us
+go on". It never asks the user. Use INIT only until the first INIT_ACK came, and RESUME
+after that.
 
 **INIT_ACK arrives:** go to SENDING and start at its `position`:
 `acked` = `next` = `position`, empty the list of un-acked chunks, `window` = 2,
-`rto` = 1000 ms, no `srtt`. Do this in SENDING too. The position may be smaller than
-before, if the receiver has lost data. If it is already `file_size`, you have nothing to
-send: wait for END.
+`rto` = 1000 ms, no `srtt`. Do this in SENDING too. If the position is already `file_size`,
+you have nothing to send: wait for END.
+
+**RESUME arrives:** go to PAUSED and send RESUME back. The receiver answers with INIT_ACK. In
+OFFERED ignore it.
 
 **REQUEST arrives:**
 
-| you know this transfer key? | do this |
+| your state | do this |
 |---|---|
-| yes | go to OFFERED and send INIT |
-| yes, but it is ENDED | send END again, see section 7 |
-| no, but you have the file and want to send it | start a new transfer: OFFERED, send INIT |
-| no | send END 3 |
+| OFFERED | send INIT again |
+| ENDED | send END again, see section 7 |
+| SENDING or PAUSED | the receiver was restarted and wants the file again. Tell your app that the old transfer has ended, and go on like with an unknown one. |
+| unknown transfer key, you have the file and want to send it | start a new transfer: OFFERED, send INIT |
+| unknown transfer key, anything else | send END 3 |
 
 **DATA_ACK arrives** (only in SENDING). If `position` is smaller than `acked` or bigger
 than `next`, ignore it. Otherwise:
@@ -310,13 +322,13 @@ than `next`, ignore it. Otherwise:
 
 ```text
  peer is away (see section 7)?
-     state = OFFERED, send nothing
+     SENDING becomes PAUSED, send nothing
 
- OFFERED:
-     send INIT, and repeat it (see "Repeat" in section 7)
+ OFFERED:  send INIT,   and repeat it (see "Repeat" in section 7)
+ PAUSED:   send RESUME, and repeat it
 
  SENDING:
-     30 s without progress?  -> state = OFFERED, send INIT
+     30 s without progress?  -> state = PAUSED
 
      is any un-acked chunk older than rto?
          send all these chunks again, remember the new time
@@ -328,11 +340,11 @@ than `next`, ignore it. Otherwise:
          send the chunk at next, add it to the list, next = next + size of the chunk
 ```
 
-Progress means that `acked` got bigger. For the 7 day limit it must get bigger than it
+Progress means that `acked` got bigger. For the 5 minute limit it must get bigger than it
 **ever** was. Otherwise a bad peer could start from 0 again and again, forever.
 
 The transfer is complete only when you get **END 0**. A DATA_ACK for the last byte is not
-enough, because the receiver still has to check the hash.
+enough, because the receiver still has to compare the hash.
 
 ## 6. The receiver
 
@@ -347,31 +359,47 @@ enough, because the receiver still has to check the hash.
       v                         +-----------------------------------------+  | all bytes
  end with END 2                                                              | are here
                                                                              v
-                                end with END 0   hash correct           +----------+
-                                (complete)    <-------------------------| CHECKING |
-                                                                        +----------+
- In all states:                                                              | hash wrong
-   got END                  ---> end, the reason tells why                   v
-   the user stops it        ---> end with END 1                    delete the bytes,
-   7 days without progress  ---> end with END 5                    end with END 4
+                                                                     compare the hash
+                                                                      |            |
+                                                                correct            wrong
+                                                                      |            |
+                                                                      v            v
+ In all states:                                            end with END 0    delete the bytes,
+   got END                     ---> end                    (complete)        end with END 4
+   the user stops it           ---> end with END 1
+   5 minutes without progress  ---> end with END 5
 
  How to end a transfer: see section 7.
 ```
 
-The app may take **as long as it wants** to say yes or no, so you can ask the user.
+The app does not have to answer at once, so you can ask the user. But the offer ends after
+5 minutes. Then close your dialog. If the user wants the file later, the app can send
+REQUEST.
+
+**Progress** means that your `position` got bigger. Nothing else counts, also not the "yes" of
+the user. The 5 minutes start when the transfer starts.
 
 **INIT arrives:**
 
 | your state | do this |
 |---|---|
 | unknown transfer key | DECIDING, ask the app |
-| DECIDING or CHECKING | ignore it |
+| DECIDING | ignore it |
 | REQUESTED | the app wanted it: go to RECEIVING, send INIT_ACK (if it is not too big for you) |
-| RECEIVING | send INIT_ACK with your `position`. **This is the resume.** |
+| RECEIVING | send INIT_ACK with your `position` |
 | ENDED | send END again, see section 7 |
 
 If you know the transfer but the `file_size` is different, one of you has a broken file:
 end it with END 4.
+
+**RESUME arrives:**
+
+| your state | do this |
+|---|---|
+| RECEIVING | send INIT_ACK with your `position`. **This is the resume.** |
+| DECIDING or REQUESTED | ignore it |
+| ENDED | send END again |
+| unknown transfer key | your client was restarted: send END 6. **Do not ask the user.** |
 
 **DATA arrives:**
 
@@ -385,17 +413,21 @@ end it with END 4.
  position >= my position, and not there yet?
      keep the chunk
      while the chunk at my position is here:
-         write it into the file, my position = my position + size of the chunk
+         write it into the file, add it to the SHA-256
+         my position = my position + size of the chunk
 
  send DATA_ACK with my position and the bits
 
  my position == file_size?
-     go to CHECKING: compare the SHA-256 of the file with file_id
+     the SHA-256 is equal to file_id?   yes -> end with END 0
+                                        no  -> delete the bytes, end with END 4
 ```
 
 You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`.
 
-* **Empty file** (`file_size` = 0): go from "app: yes" directly to CHECKING, no DATA comes.
+* The bytes arrive here in the right order, so you can compute the SHA-256 while you receive.
+  You do not need to read the file again at the end.
+* **Empty file** (`file_size` = 0): after "app: yes" compare the hash at once, no DATA comes.
 * **You already have this file?** The app can compare `file_id` with its files. Then say
   yes, and end it with END 0 at once. Nothing is sent twice.
 
@@ -403,11 +435,11 @@ You need at most 32 buffers: the chunk goes into buffer `(position / 1224) % 32`
 
 ```text
  REQUESTED:                              send REQUEST, and repeat it
- RECEIVING, 60 s without progress:       send REQUEST, and repeat it, but start with 60 s
+ RECEIVING, 30 s without progress:       send RESUME,  and repeat it
 ```
 
-This repairs the case that the sender has forgotten the transfer. It answers with INIT or
-with END, so you never wait for nothing. For "repeat" see section 7.
+The RESUME finds out if the sender still knows the transfer. If its client was restarted, it
+answers with END 6, and you do not wait for nothing. For "repeat" see section 7.
 
 ## 7. Going away and coming back
 
@@ -421,10 +453,11 @@ A peer is **there** if all of these are true. Check it every time, it costs noth
 ```
 
 Otherwise the peer is **away**. It does not matter who left, or why. A transfer does
-**not** end because of this. Both sides keep it, and the same 3 steps start it again:
+**not** end at once because of this. Both sides keep it in memory for up to 5 minutes, and 3
+steps start it again:
 
 ```text
- 1. the sender sees the peer again     -> sends INIT
+ 1. the sender sees the peer again     -> sends RESUME
  2. the receiver knows the transfer    -> answers INIT_ACK with its position
  3. the sender continues from there
 ```
@@ -437,10 +470,10 @@ this protocol is: **it is not done until the other side has answered.**
 
 ### Repeat
 
-INIT, REQUEST and END wait for an answer. Send them again until it comes:
+INIT, REQUEST, RESUME and END wait for an answer. Send them again until it comes:
 
 ```text
- send it now, then after 5 s, 10 s, 20 s, 40 s, ... but never wait longer than 300 s
+ send it now, then after 5 s, 10 s, 20 s, 30 s, 30 s, 30 s, ...
  peer is away: do not send
 
  start again with "now" and 5 s when:
@@ -452,10 +485,10 @@ INIT, REQUEST and END wait for an answer. Send them again until it comes:
 |---|---|
 | INIT | INIT_ACK or END |
 | REQUEST | INIT or END |
+| RESUME | from the sender: INIT_ACK or END. From the receiver: RESUME or END |
 | END | END_ACK |
 
-The waiting time gets longer to save battery. The user may need hours to say "yes", and INIT
-gets no answer until then. This is normal.
+While the user thinks about a "yes", INIT gets no answer. This is normal.
 
 If Tox says that it could not send a packet, try it again in the next round.
 
@@ -465,9 +498,10 @@ The keys must be the same as before:
 
 | what happened | own key after coming back | resume? |
 |---|---|---|
-| connection lost, timeout | same | **yes** |
-| app closed and started again, with the Tox savedata | same | **yes**, if you saved the transfers |
-| `tox_group_disconnect()`, then `tox_group_reconnect()` | same | **yes** |
+| connection lost, or phone asleep, less than 5 minutes | same | **yes** |
+| `tox_group_disconnect()`, then `tox_group_reconnect()`, less than 5 minutes | same | **yes** |
+| away for more than 5 minutes | same | **no**, both sides end it |
+| the Tox client was restarted | same | **no**, its transfers are gone |
 | `tox_group_leave()`, then joined again | **new** (Tox deletes the old one) | **no** |
 | another group, or another peer | different | no |
 
@@ -475,6 +509,26 @@ After `tox_group_leave()` the peer is a stranger for Tox and for you. End all tr
 of this group yourself when your app calls it, and send END 1 before. If the group or your
 own key from the transfer key does not exist any more, end the transfer: it can never
 come back.
+
+### When a client restarts
+
+All transfers are only in memory, so a restarted client knows nothing. That is fine. The
+other side finds out in one of these ways:
+
+```text
+ the restarted client comes back soon:
+     the other side sends RESUME (after 30 s without progress at the latest)
+     the restarted client does not know it     -> END 6, the transfer ends
+
+ the restarted client does not come back:
+     5 minutes without progress                -> the transfer ends
+```
+
+Delete unfinished files of the last run when your client starts.
+
+The user can send or request the same file again at any time. This is a new transfer. If
+the receiver still has the old one, it just goes on from there, because `file_id` proves
+that it is the same file.
 
 ### Ending a transfer
 
@@ -485,65 +539,45 @@ same:
  YOU end it                                  THE OTHER SIDE
 
  1. state = ENDED, with the reason
- 2. save it on disk
- 3. send END, and repeat it       ------->   1. tell the app, forget the transfer
-    until END_ACK comes                      2. save that on disk
- 4. got END_ACK: forget it        <-------   3. send END_ACK
+ 2. send END, and repeat it       ------->   1. tell the app, forget the transfer
+    until END_ACK comes           <-------   2. send END_ACK
+ 3. got END_ACK: forget it
 ```
 
-* **Never forget an ended transfer before END_ACK comes**, also when the peer is away for
-  days. Otherwise it would start again when the peer comes back: a stopped file would be
-  sent anyway, or a finished file a second time.
-* In ENDED, answer INIT and REQUEST with END. Ignore everything else, except END and
+* **Keep an ended transfer until END_ACK comes, or for 6 minutes.** Otherwise it would start
+  again when the peer comes back: a stopped file would be sent anyway, or a finished file a
+  second time.
+* Why 6 minutes? The other side ends the transfer by itself after 5 minutes without
+  progress. After 6 minutes nobody knows it any more, so nothing can start again. **Do not
+  make this time shorter than the 5 minutes.**
+* In ENDED, answer INIT, REQUEST and RESUME with END. Ignore everything else, except END and
   END_ACK.
 * END for a transfer that you do not know: just answer with END_ACK. Your last END_ACK was
   lost.
 * Both sides end it at the same time? Nothing special: both get END, both answer END_ACK.
 * END 0 that comes from the sender is wrong. Treat it like END 1.
 * If your **own** app sends or requests the same file again, this replaces ENDED.
-* No END_ACK for 7 days: forget it.
+* The receiver has the complete file, but goes away before its END 0 arrives, and does not
+  come back in time: then the sender ends with "too old", although the file has arrived.
+  This can not be avoided.
 
-### The 7 day limit
-
-Do not compare dates. The clock of a phone can jump, for example from 1970 to today after a
-restart. Count days instead, and save both values on disk:
+### The 5 minute limit
 
 ```text
- today = unix time / 86400
- today is different from the saved day?   -> saved day = today, quiet_days = quiet_days + 1
- progress?                                -> saved day = today, quiet_days = 0
- quiet_days > 7?                          -> end with END 5
+ no progress for 5 minutes?   -> end with END 5
 ```
 
-A wrong clock costs at most one or two days. A phone that was off for two weeks only counts
-one day, so it gets a chance to go on.
+It is the same on both sides, and it counts in **every** state, also when the peer is away.
+So every transfer ends, whatever happens.
 
-### Saving
+**The clock must also count while the phone sleeps.** Check the limit first when your app
+wakes up, before you send anything:
 
-Save this on disk for each transfer, so it survives a restart of the app:
-
-| value | why |
+| system | clock |
 |---|---|
-| the 128 byte transfer key | finds the group, both peers and the file |
-| `file_size`, `kind`, `filename` | the sender needs them for INIT |
-| the state (also ENDED, with its reason), and where the file is on your disk | the app can be killed at any time |
-| receiver: `position` | where to go on |
-| `quiet_days` and its saved day | for the 7 day limit |
-
-* Receiver: write the file bytes to disk **first**, then save `position`. If the app
-  crashes between, you only get some bytes again. The other order would leave a hole.
-* A new state must be saved **before** you send the packet that belongs to it. For
-  `position`, saving every few seconds is enough.
-* A phone can kill your app without a warning. Do not wait for an "app is closing" event.
-* After a start, SENDING becomes OFFERED, and CHECKING is done again.
-* Receiver: is the unfinished file gone, or shorter than `position`? Phones sometimes delete
-  files. Then set `position` to 0 and start again.
-* Sender: the file could have changed on your disk. Before you go on after a restart,
-  check that size and change time are the same, or compute the hash again. If the file is
-  different or gone, end it with END 3.
-* Receiver: use one unfinished file per transfer key. Rename it after the hash is correct,
-  then save ENDED, then send END 0.
-* Save the Tox savedata too, right after you join a group. It contains your group key.
+| Linux, Android | `clock_gettime(CLOCK_BOOTTIME)`. Not `CLOCK_MONOTONIC`, it stops while the phone sleeps. |
+| iOS, macOS | `mach_continuous_time()` |
+| Windows | `GetTickCount64()` |
 
 ## 8. Code to start with
 
@@ -614,6 +648,7 @@ static bool length_is_ok(uint8_t packet_id, size_t length)
     {
         case 0xC0:                  /* REQUEST */
         case 0xC5:                  /* END_ACK */
+        case 0xC7:                  /* RESUME */
         {
             return length == 129;
         }
@@ -668,7 +703,7 @@ static bool key_is_ok(uint8_t packet_id, const Transfer_Key *key, const uint8_t 
         return false;
     }
 
-    if (packet_id == 0xC5 || packet_id == 0xC6)     /* END_ACK, END: both may send it */
+    if (packet_id >= 0xC5)                          /* END_ACK, END, RESUME: from both */
     {
         return from_sender || from_receiver;
     }
@@ -824,9 +859,9 @@ static size_t read_filename(const uint8_t *field, uint8_t *name)
 **Hash of a big file:** use `crypto_hash_sha256_init()`, `_update()` and `_final()` from
 libsodium, so you do not need the whole file in memory.
 
-**Use whole milliseconds** (`uint64_t`, monotonic clock) for all short times. A `float`
-gets too coarse after some days, and then your timers stop. Use unix time only for the
-7 day limit.
+**Use whole milliseconds** (`uint64_t`) for all times, from the clock in section 7. A `float`
+gets too coarse after some days, and then your timers stop. Do not use the date and time of
+the phone, it can jump.
 
 ## 9. Why nothing can get mixed up
 
@@ -839,8 +874,9 @@ gets too coarse after some days, and then your timers stop. Use unix time only f
 | the sender comes back with other content | other content has another `file_id` |
 | the peer sends more than `file_size` | such a DATA packet is ignored |
 | the file is damaged, or the peer lies about the `file_id` | the hash at the end is wrong |
-| a transfer never ends | 7 days without progress end it |
-| a stopped or finished transfer starts again | ENDED is kept and saved until END_ACK comes |
+| a transfer never ends | 5 minutes without progress end it |
+| a client restarts and forgets everything | RESUME gets the answer END 6, or the 5 minutes are over |
+| a stopped or finished transfer starts again | ENDED is kept until END_ACK comes, or until the other side has given up |
 | a phone sleeps, and nobody notices it | everything is repeated until there is an answer |
 
 ## 10. Limits and other clients
@@ -851,7 +887,7 @@ gets too coarse after some days, and then your timers stop. Use unix time only f
 * Both peers must be online **at the same time** to make progress. Nobody stores the file in
   between. Two phones that are never awake together will never finish.
 * Some phone systems stop all apps in the background after some seconds. The transfer waits
-  then, and goes on when the app is open again.
+  then, and goes on when the app is open again within 5 minutes.
 * Every transfer has its own window. Many transfers at the same time can fill a slow phone
   connection. Send only 2 or 3 files to one peer at once, and let the others wait in OFFERED.
 * `file_size` can be any u64. Set a limit in your app, and check the free space on your
