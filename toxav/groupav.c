@@ -522,24 +522,33 @@ int groupchat_disable_av(const Group_Chats *g_c, uint32_t groupnumber)
     const int numpeers = group_number_peers(g_c, groupnumber, false);
 
     if (numpeers < 0) {
-        kill_group_av(group_av);
+        /* The peer count is unknown, so no peers were cleared. The groupchat
+         * still points at the A/V object, so it must stay alive.
+         */
         return -1;
     }
 
     for (uint32_t i = 0; i < numpeers; ++i) {
-        group_av_peer_delete(group_av, groupnumber, group_peer_get_object(g_c, groupnumber, i));
+        /* Detach the peer object from the groupchat before deleting it, so
+         * nothing can reach it after it has been freed.
+         */
+        void *peer_object = group_peer_get_object(g_c, groupnumber, i);
         group_peer_set_object(g_c, groupnumber, i, nullptr);
+        group_av_peer_delete(group_av, groupnumber, peer_object);
     }
-
-    kill_group_av(group_av);
 
     if (group_set_object(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_new(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_peer_delete(g_c, groupnumber, nullptr) == -1
             || callback_groupchat_delete(g_c, groupnumber, nullptr) == -1) {
+        /* Clearing failed and the groupchat may still reference the A/V
+         * object, so it must not be freed here.
+         */
         return -1;
     }
 
+    /* Every clear step succeeded, so it is now safe to free the A/V object. */
+    kill_group_av(group_av);
     return 0;
 }
 
