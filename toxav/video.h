@@ -76,6 +76,7 @@ VPX_DL_BEST_QUALITY   (0)       deadline parameter analogous to VPx BEST QUALITY
 #define VIDEO_QUEUE_DELAY_SOFT_MS 80 // the queue starts to grow
 #define VIDEO_QUEUE_DELAY_HARD_MS 200 // the queue is long
 #define VIDEO_QUEUE_DELAY_BASE_WINDOW_MS 10000 // the fastest frame is searched in the last 10 to 20 seconds
+#define VIDEO_QUEUE_DELAY_VALID_MS 1000 // forget the queue delay when no complete frame came for this long
 
 #define GUESS_REMOTE_ENCODER_DELAY_MS 100 // guess how long the remote end took to encode 1 video frame in ms
 

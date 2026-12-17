@@ -117,6 +117,22 @@ static void video_queue_delay_update(VCSession *vc, uint64_t now_ms, uint32_t fr
     vc->queue_delay_level_ts = now_ms;
 }
 
+/*
+ * return the current queue delay level: 0 = no queue, 1 = queue starts to grow, 2 = queue is long
+ */
+static int32_t video_queue_delay_level_get(VCSession *vc)
+{
+    const uint64_t now_ms = current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms - vc->queue_delay_level_ts) > VIDEO_QUEUE_DELAY_VALID_MS)
+    {
+        // too old, we do not know the queue delay now
+        return 0;
+    }
+
+    return vc->queue_delay_level;
+}
+
 VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t friend_number,
                   toxav_video_receive_frame_cb *cb, void *cb_data)
 {
@@ -714,6 +730,20 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
             vc->video_incoming_frame_orientation = TOXAV_CLIENT_INPUT_VIDEO_ORIENTATION_270;
         }
 
+        // HINT: tell the sender about a growing network queue, by adding lost bytes to the report
+        const int32_t queue_delay_level = video_queue_delay_level_get(vc);
+
+        if (queue_delay_level == 1)
+        {
+            // lost = 1/3 of received --> the sender sees about 25% loss
+            bwc_add_lost_v3(bwc, (header_v3_0->data_length_full / 3), true);
+        }
+        else if (queue_delay_level == 2)
+        {
+            // lost = received --> the sender sees about 50% loss
+            bwc_add_lost_v3(bwc, header_v3_0->data_length_full, true);
+        }
+
         bwc_add_recv(bwc, header_v3_0->data_length_full);
 
         if ((int32_t)header_v3_0->sequnum < (int32_t)vc->last_seen_fragment_seqnum) {
@@ -943,6 +973,12 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         return ret_value;
     } else {
         // no frame data available
+        if (video_queue_delay_level_get(vc) == 2)
+        {
+            // HINT: the queue is long and nothing can be played. the sender must know that now
+            bwc_add_lost_v3(bwc, 1000, true);
+        }
+
         if (removed_entries > 0) {
             LOGGER_API_WARNING(tox, "no frame read, but removed entries=%d", (int)removed_entries);
         }
