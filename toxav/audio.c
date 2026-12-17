@@ -374,9 +374,24 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
                 rc = OPUS_BAD_ARG;
             }
 
-            free(msg);
-            msg = NULL;
-        } else {
+            if (rc < 0)
+            {
+                LOGGER_API_WARNING(ac->tox, "Audio concealment error: %s", opus_strerror(rc));
+            }
+            else
+            {
+                // the record timestamp of a lost frame is not known, so use 0
+                deliver_audio_frame(ac, rc, 0);
+            }
+        }
+
+        // "msg" is the good packet that came after the gap. it must be played also.
+        if (msg == NULL)
+        {
+            return ret_value;
+        }
+        else
+        {
 
             int use_fec = 0;
             /* TODO: check if we have the full data of this frame */
