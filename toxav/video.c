@@ -469,7 +469,7 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         (vc->video_received_first_frame == 0) ||
         (vc->has_rountrip_time_ms == 0) ||
         (
-            (video_frame_diff > 1000) && (video_frame_diff < 10000))
+            (video_frame_diff > VIDEO_LATE_PLAY_ALL_MS) && (video_frame_diff < 10000))
         )
     {
         tsb_range_ms_used = UINT32_MAX;
