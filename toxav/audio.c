@@ -292,6 +292,28 @@ static inline bool jbuf_is_empty(struct TSBuffer *q)
     return res;
 }
 
+/*
+ * Give one decoded audio frame (it is in ac->temp_audio_buffer) to the client.
+ *
+ * sample_count: number of samples per channel, must be 0 or more
+ * pts: record timestamp of this frame, or 0 if it is not known
+ */
+static void deliver_audio_frame(ACSession *ac, int sample_count, uint64_t pts)
+{
+    if (ac->acb_pts)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                    ac->lp_sampling_rate, ac->acb_pts_user_data, pts);
+    }
+    else if (ac->acb)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                ac->lp_sampling_rate, ac->acb_user_data);
+    }
+}
+
 uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timestamp, uint64_t *v_r_timestamp,
                    uint64_t *v_l_timestamp,
                    int64_t *timestamp_difference_adjustment_for_audio,
@@ -436,17 +458,7 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc < 0) {
             LOGGER_API_WARNING(ac->tox, "Decoding error: %s", opus_strerror(rc));
         } else {
-            if (ac->acb_pts) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_pts_user_data, header_pts_saved);
-                return ret_value;
-            } else if (ac->acb) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_user_data);
-                return ret_value;
-            }
+            deliver_audio_frame(ac, rc, header_pts_saved);
         }
 
         return ret_value;
