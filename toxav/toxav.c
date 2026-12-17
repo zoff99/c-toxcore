@@ -2098,6 +2098,142 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  * :: Internal
  *
  ******************************************************************************/
+/*
+ * ---------------------------------------------------------------------------
+ * H264 bandwidth control (sender side)
+ *
+ * Input:  the loss value of each report from the receiver (about 4 to 5 per second)
+ * Output: call->video_bit_rate
+ *
+ * Rules:
+ *  - no loss: raise the bitrate by 6%.
+ *  - some loss over a longer time: lower the bitrate by 15%, at most once per second.
+ * ---------------------------------------------------------------------------
+ */
+#define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
+#define H264_BW_AVG_LOSS_CUT_PERCENT 5.0f // smoothed loss that lowers the bitrate
+#define H264_BW_AVG_LOSS_HOLD_PERCENT 2.0f // smoothed loss that stops raising the bitrate
+
+/* return true if the H264 bandwidth control is in charge of this call */
+static bool h264_bw_is_used(const ToxAVCall *call)
+{
+    if (call->video == NULL)
+    {
+        return false;
+    }
+
+    if (call->video_bit_rate == 0)
+    {
+        // video sending is turned off
+        return false;
+    }
+
+    if (call->video->video_bitrate_autoset == 0)
+    {
+        // client does not want bitrate autoset
+        return false;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H264)
+    {
+        return true;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H265)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+/* set a new video bitrate, and keep it inside of the allowed range */
+static void h264_bw_set_rate(ToxAVCall *call, uint32_t new_rate)
+{
+    if (new_rate < VIDEO_BITRATE_MIN_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MIN_AUTO_VALUE_H264;
+    }
+    else if (new_rate > VIDEO_BITRATE_MAX_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MAX_AUTO_VALUE_H264;
+    }
+
+    if (new_rate > (uint32_t)call->video->video_max_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_max_bitrate;
+    }
+
+    if (new_rate < (uint32_t)call->video->video_min_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_min_bitrate;
+    }
+
+    call->video_bit_rate = new_rate;
+    call->video_bit_rate_not_yet_set = new_rate;
+}
+
+/*
+ * a loss report arrived from the receiver.
+ * loss: 0.0 = nothing lost, 1.0 = everything lost
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_on_report(ToxAVCall *call, float loss)
+{
+    // make sure that a broken value can do no harm
+    if (!(loss >= 0.0f))
+    {
+        loss = 0.0f;
+    }
+    else if (loss > 1.0f)
+    {
+        loss = 1.0f;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint32_t rate = call->video_bit_rate;
+    const int32_t loss_percent = (int32_t)(loss * 100.0f);
+
+    call->h264_bw_loss_average = (call->h264_bw_loss_average * 0.7f) + ((float)loss_percent * 0.3f);
+
+    const uint64_t ms_since_change = now_ms - call->h264_bw_last_change_ts;
+
+    // ---------- some loss over a longer time ----------
+    if (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_CUT_PERCENT)
+    {
+        if (ms_since_change >= 1000)
+        {
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, (rate * 85) / 100);
+        }
+
+        return;
+    }
+
+    if ((loss_percent >= H264_BW_LOSS_CLEAN_PERCENT)
+            || (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_HOLD_PERCENT))
+    {
+        // not clean enough to raise the bitrate
+        return;
+    }
+
+    // ---------- no loss: raise the bitrate ----------
+    if (ms_since_change < 500)
+    {
+        return;
+    }
+
+    uint32_t step = (rate * 6) / 100;
+
+    if (step < 20)
+    {
+        step = 20;
+    }
+
+    h264_bw_set_rate(call, rate + step);
+}
+
 void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *user_data)
 {
     if (!user_data)
@@ -2117,6 +2253,14 @@ void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *u
 
     pthread_mutex_lock(call->toxav_call_mutex);
     if (call->active == 0) {
+        pthread_mutex_unlock(call->toxav_call_mutex);
+        return;
+    }
+
+    if (h264_bw_is_used(call))
+    {
+        // HINT: H264 has its own bandwidth control. it only needs this mutex, so no report gets lost
+        h264_bw_on_report(call, loss);
         pthread_mutex_unlock(call->toxav_call_mutex);
         return;
     }

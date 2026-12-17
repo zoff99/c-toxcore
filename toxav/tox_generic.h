@@ -112,6 +112,10 @@ struct ToxAVCall {
     uint32_t video_bit_rate_last_last_changed; // only for callback info
     uint32_t video_bit_rate_last_last_changed_cb_ts;
 
+    /* --- H264 bandwidth control (sender side), see h264_bw_on_report() in toxav.c --- */
+    uint64_t h264_bw_last_change_ts; /* when the bitrate was last lowered */
+    float h264_bw_loss_average; /* smoothed loss in percent */
+
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
 
