@@ -2010,7 +2010,15 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     // x265_param_parse(param, "log-level", "debug");
 
     // printf("vc_init_encoder_h265:vc->h264_enc_bitrate = %d\n", (int)vc->h264_enc_bitrate);
-    uint32_t bit_rate_override = 800 * 1000;
+    // HINT: use the bitrate that the caller asked for (it was fixed to 800 kbit/s before)
+    uint32_t bit_rate_override = bit_rate;
+
+    if (bit_rate_override < 1000)
+    {
+        // HINT: x265 can not work with 0 kbit/s, so fall back to the default
+        bit_rate_override = VIDEO_BITRATE_INITIAL_VALUE_H264 * 1000;
+    }
+
     vc->h264_enc_bitrate = bit_rate_override;
     //******// param->bitrate = 
 
