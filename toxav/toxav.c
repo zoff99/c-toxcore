@@ -2137,6 +2137,9 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
 #define H264_BW_SILENCE_BASE_MS 1000 // no report for this long means "silence"
 #define H264_BW_SILENCE_REPEAT_MS 500 // go down again when the silence goes on for this long
 #define H264_BW_SILENCE_ARMED_MS 5000 // only when a report without loss came in this time before
+#define H264_BW_SILENCE_FALSE_ALARM_MS 400 // a clean report this soon after "silence" means: false alarm
+#define H264_BW_SILENCE_EXTRA_MS 1000 // after a false alarm wait this much longer ...
+#define H264_BW_SILENCE_EXTRA_TIME_MS 30000 // ... for this long
 
 /* return true if the H264 bandwidth control is in charge of this call */
 static bool h264_bw_is_used(const ToxAVCall *call)
@@ -2282,9 +2285,30 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
     const uint32_t rate = call->video_bit_rate;
     const int32_t loss_percent = (int32_t)(loss * 100.0f);
     const bool first_after_silence = (call->h264_bw_silence_count > 0);
+    const bool silence_was_false_alarm = (call->h264_bw_silence_count == 1)
+                                         && call->h264_bw_silence_started_drain
+                                         && (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+                                         && ((now_ms - call->h264_bw_last_silence_ts) < H264_BW_SILENCE_FALSE_ALARM_MS);
 
     call->h264_bw_last_report_ts = now_ms;
     call->h264_bw_silence_count = 0;
+
+    if (silence_was_false_alarm)
+    {
+        // a report came right after we lowered the bitrate and it shows no loss:
+        // only some reports got lost on the way. undo everything, and wait longer the next time
+        call->h264_bw_draining = false;
+        call->h264_bw_ramping = false;
+        call->h264_bw_working_rate = call->h264_bw_saved_working_rate;
+        call->h264_bw_hold_ms = call->h264_bw_saved_hold_ms;
+        call->h264_bw_last_drain_ts = call->h264_bw_saved_last_drain_ts;
+        call->h264_bw_memory_ts = call->h264_bw_saved_memory_ts;
+        call->h264_bw_last_change_ts = now_ms;
+        call->h264_bw_last_clean_report_ts = now_ms;
+        call->h264_bw_silence_extra_until_ts = now_ms + H264_BW_SILENCE_EXTRA_TIME_MS;
+        h264_bw_set_rate(call, call->h264_bw_saved_rate);
+        return;
+    }
 
     if (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
     {
@@ -2537,6 +2561,12 @@ static void h264_bw_check_silence(ToxAVCall *call)
     // at a low frame rate the reports come less often
     uint64_t silence_limit_ms = H264_BW_SILENCE_BASE_MS + (3 * frame_gap_ms);
 
+    if (now_ms < call->h264_bw_silence_extra_until_ts)
+    {
+        // reports got lost on the way a short time ago
+        silence_limit_ms = silence_limit_ms + H264_BW_SILENCE_EXTRA_MS;
+    }
+
     if ((now_ms - call->h264_bw_last_report_ts) <= silence_limit_ms)
     {
         return;
@@ -2552,10 +2582,18 @@ static void h264_bw_check_silence(ToxAVCall *call)
 
     if (!call->h264_bw_draining)
     {
+        // remember the values, in case this turns out to be a false alarm
+        call->h264_bw_saved_rate = call->video_bit_rate;
+        call->h264_bw_saved_working_rate = call->h264_bw_working_rate;
+        call->h264_bw_saved_hold_ms = call->h264_bw_hold_ms;
+        call->h264_bw_saved_last_drain_ts = call->h264_bw_last_drain_ts;
+        call->h264_bw_saved_memory_ts = call->h264_bw_memory_ts;
+        call->h264_bw_silence_started_drain = true;
         h264_bw_start_drain(call, now_ms, (call->video_bit_rate * 7) / 10);
     }
     else
     {
+        call->h264_bw_silence_started_drain = false;
         h264_bw_drain_more(call, now_ms);
     }
 }

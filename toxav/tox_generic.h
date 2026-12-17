@@ -129,6 +129,13 @@ struct ToxAVCall {
     uint64_t h264_bw_last_silence_ts; /* when missing reports last lowered the bitrate */
     uint64_t h264_bw_last_frame_ts; /* when we last sent a video frame */
     uint32_t h264_bw_silence_count; /* how often missing reports lowered the bitrate since the last report */
+    uint64_t h264_bw_silence_extra_until_ts; /* until then wait longer before missing reports count */
+    bool h264_bw_silence_started_drain; /* true: the active drain was started by missing reports */
+    uint32_t h264_bw_saved_rate; /* the values from before missing reports lowered the bitrate */
+    uint32_t h264_bw_saved_working_rate;
+    uint32_t h264_bw_saved_hold_ms;
+    uint64_t h264_bw_saved_last_drain_ts;
+    uint64_t h264_bw_saved_memory_ts;
 
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
