@@ -1991,7 +1991,9 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     param->bRepeatHeaders = 1;
     param->bAnnexB = 1;
     param->keyframeMax = 60; // every n-th frame is an I-frame
-    param->bIntraRefresh = 1;
+    // HINT: intra refresh never sends an IDR frame after the first one, so
+    //       a decoder that lost one frame can not recover. use real IDR frames.
+    param->bIntraRefresh = 0;
 
 
     // x265_param_parse(param, "fps", "20");
