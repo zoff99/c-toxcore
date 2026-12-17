@@ -204,7 +204,7 @@ typedef struct VCSession_s {
     int32_t  last_seen_fragment_seqnum;
     uint16_t count_old_video_frames_seen;
     uint32_t last_requested_keyframe_ts;
-    uint32_t last_sent_keyframe_ts;
+    uint64_t last_sent_keyframe_ts; /* must be 64 bit, in 32 bit it wraps after 49.7 days uptime */
     uint32_t decoder_soft_deadline[VIDEO_DECODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
     uint8_t  decoder_soft_deadline_index;
     uint32_t encoder_soft_deadline[VIDEO_ENCODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
