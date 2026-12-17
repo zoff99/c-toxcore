@@ -75539,7 +75539,19 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
             if ((ac->lp_sampling_rate > 0) && (ac->lp_sampling_rate <= AUDIO_MAX_SAMPLING_RATE))
             {
                 int fs = (ac->lp_sampling_rate * ac->lp_frame_duration) / 1000;
-                rc = opus_decode(ac->decoder, NULL, 0, ac->temp_audio_buffer, fs, 1);
+                const uint8_t *fec_data = NULL; // NULL: opus has to guess the lost audio
+                int fec_length = 0;
+
+                // the packet after the gap can hold a low quality copy (FEC) of the lost audio.
+                // the first 4 bytes are the sampling rate, the opus data starts after that
+                if ((msg != NULL) && (msg->len > 4))
+                {
+                    fec_data = msg->data + 4;
+                    fec_length = msg->len - 4;
+                }
+
+                // last parameter 1: decode the FEC copy. if there is none, opus guesses the audio
+                rc = opus_decode(ac->decoder, fec_data, fec_length, ac->temp_audio_buffer, fs, 1);
             }
             else
             {
