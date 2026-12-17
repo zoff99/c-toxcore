@@ -2165,6 +2165,9 @@ static void vc_kill_encoder_h265(VCSession *vc)
 }
 #endif
 
+// the H265 encoder is only opened again, if the bitrate changed by at least this many percent
+#define H265_MIN_BITRATE_CHANGE_PERCENT 15
+
 int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
                                 uint16_t width, uint16_t height,
                                 int16_t kf_max_dist)
@@ -2187,17 +2190,20 @@ int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
             (vc->h264_enc_bitrate != bit_rate))
     {
         // HINT: just bitrate has changed
-        // LOGGER_API_WARNING(vc->av->tox, "vc_reconfigure_encoder_h265:1:bit_rate = %d vc->h264_enc_bitrate = %d", (int)bit_rate, (int)vc->h264_enc_bitrate);
-        x265_param *param = x265_param_alloc();
-        x265_encoder_parameters(vc->h265_encoder, param);
+        // HINT: x265_encoder_reconfig() returned OK here, but the real bitrate did not
+        //       change. so the encoder is opened again (this also sends an IDR frame).
+        //       small changes are skipped, to not send an IDR frame all the time.
+        uint32_t old_rate = vc->h264_enc_bitrate;
+        uint32_t rate_diff = (bit_rate > old_rate) ? (bit_rate - old_rate) : (old_rate - bit_rate);
 
-        param->rc.bitrate = (int)(bit_rate / 1000);
-        param->rc.vbvBufferSize = 50 + (((int)(bit_rate / 1000)) * VIDEO_BUF_FACTOR_H264);
-        param->rc.vbvMaxBitrate = ((int)(bit_rate / 1000)) - 1;
+        if (((uint64_t)rate_diff * 100) < ((uint64_t)old_rate * H265_MIN_BITRATE_CHANGE_PERCENT))
+        {
+            // HINT: return early, so the old bitrate is kept and small changes add up
+            return 0;
+        }
 
-        int res = x265_encoder_reconfig(vc->h265_encoder, param);
-        // printf("x265 [****] x265_encoder_reconfig:res=%d bitrate=%d\n", (int)res, (int)(bit_rate / 1000));
-        x265_param_free(param);
+        vc_kill_encoder_h265(vc);
+        vc_init_encoder_h265(log, vc, bit_rate, width, height);
     }
     else
     {
