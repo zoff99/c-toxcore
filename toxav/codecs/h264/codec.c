@@ -2063,6 +2063,12 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     vc->h265_encoder = x265_encoder_open(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder=%p", (void *)vc->h265_encoder);
 
+    if (vc->h265_encoder == NULL)
+    {
+        // HINT: vc->av may be NULL here, so we can not use LOGGER_API_WARNING
+        printf("vc_init_encoder_h265: x265_encoder_open failed\n");
+    }
+
     x265_param_free(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder:ready");
 }
@@ -2476,6 +2482,12 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
 
     LOGGER_API_DEBUG(av->tox, "encode_frame_h265:start");
 
+    if (call->video->h265_encoder == NULL)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:encoder is not open");
+        return 1;
+    }
+
     call->video->h265_in_pic->pts = (int64_t)(*video_frame_record_timestamp);
     LOGGER_API_DEBUG(av->tox, "X265:in_ts:%lu", (*video_frame_record_timestamp));
 
@@ -2495,7 +2507,13 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
     memcpy(call->video->h265_in_pic->planes[0], y, (width * height));
     memcpy(call->video->h265_in_pic->planes[1], u, (width / 2) * (height / 2));
     memcpy(call->video->h265_in_pic->planes[2], v, (width / 2) * (height / 2));
-    x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+    int encode_result = x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+
+    if (encode_result < 0)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:x265_encoder_encode failed: %d", encode_result);
+        return 1;
+    }
 
     *video_frame_record_timestamp = (uint64_t)call->video->h265_out_pic->pts;
     LOGGER_API_DEBUG(av->tox, "X265:out_ts:%lu", (*video_frame_record_timestamp));
