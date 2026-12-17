@@ -679,6 +679,25 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
 
             LOGGER_API_DEBUG(tox, "missing some video frames: missing count=%d", (int)missing_frames_count);
 
+            // HINT: after a missing frame the H264 decoder shows nothing until the next keyframe.
+            //       so ask the sender for a keyframe now, but only once per second
+            const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
+
+            if ((missing_frames_count > 0)
+                    && ((now_ms_32 - vc->last_requested_keyframe_ts) > VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF))
+            {
+                uint8_t keyframe_request[2];
+                keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
+                keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
+
+                if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
+                {
+                    LOGGER_API_WARNING(tox, "could not send keyframe request");
+                }
+
+                vc->last_requested_keyframe_ts = now_ms_32;
+            }
+
 #define NORMAL_MISSING_FRAME_COUNT_TOLERANCE 1
 #define WHEN_SKIPPING_MISSING_FRAME_COUNT_TOLERANCE 2
 
