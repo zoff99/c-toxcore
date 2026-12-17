@@ -55,16 +55,22 @@ int video_send_custom_lossless_packet(Tox *tox, int32_t friendnumber, const uint
  */
 static void video_queue_delay_update(VCSession *vc, uint64_t now_ms, uint32_t frame_record_timestamp)
 {
-    // the 2 clocks are from different computers, so only changes of this value have a meaning
-    const int32_t delay = (int32_t)((uint32_t)now_ms - frame_record_timestamp);
+    // the 2 clocks are from different computers. we do not know which of them has the higher value,
+    // so this difference can be any number from 0 to 2^32 - 1. only changes of it have a meaning
+    const uint32_t clock_difference = (uint32_t)now_ms - frame_record_timestamp;
 
     if (vc->queue_delay_window_start_ts == 0)
     {
         // first frame of this call
+        vc->queue_delay_first_clock_difference = clock_difference;
         vc->queue_delay_base_current = INT32_MAX;
         vc->queue_delay_base_previous = INT32_MAX;
         vc->queue_delay_window_start_ts = now_ms;
     }
+
+    // how much the clock difference changed since the first frame of this call.
+    // this is a small number around 0, whichever of the 2 clocks has the higher value
+    const int32_t delay = (int32_t)(clock_difference - vc->queue_delay_first_clock_difference);
 
     if ((now_ms - vc->queue_delay_window_start_ts) > VIDEO_QUEUE_DELAY_BASE_WINDOW_MS)
     {

@@ -320,6 +320,7 @@ typedef struct VCSession_s {
     void *vcb_h264_pts_user_data;
 
     /* queue delay detection (H264 receiver) */
+    uint32_t queue_delay_first_clock_difference; /* clock difference at the first frame of the call */
     int32_t queue_delay_base_current; /* fastest frame in the current time window */
     int32_t queue_delay_base_previous; /* fastest frame in the previous time window */
     uint64_t queue_delay_window_start_ts; /* when the current time window started */
