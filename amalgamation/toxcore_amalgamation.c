@@ -18781,6 +18781,21 @@ VPX_DL_BEST_QUALITY   (0)       deadline parameter analogous to VPx BEST QUALITY
 #define AV_BUFFERING_DELTA_MS 5
 #endif
 
+/*
+ * Video that is late by up to this many ms is still played.
+ * A skipped frame makes the H264 decoder show nothing until the next keyframe.
+ */
+#define VIDEO_LATE_PLAY_ALL_MS 300
+
+/*
+ * H264 receiver: detect a growing network queue from the frame timestamps.
+ * "queue delay" = how much later a frame arrives than the fastest frame of the last seconds.
+ */
+#define VIDEO_QUEUE_DELAY_SOFT_MS 80 // the queue starts to grow
+#define VIDEO_QUEUE_DELAY_HARD_MS 200 // the queue is long
+#define VIDEO_QUEUE_DELAY_BASE_WINDOW_MS 10000 // the fastest frame is searched in the last 10 to 20 seconds
+#define VIDEO_QUEUE_DELAY_VALID_MS 1000 // forget the queue delay when no complete frame came for this long
+
 #define GUESS_REMOTE_ENCODER_DELAY_MS 100 // guess how long the remote end took to encode 1 video frame in ms
 
 typedef enum PACKET_TOXAV_COMM_CHANNEL_FUNCTION {
@@ -19022,6 +19037,15 @@ typedef struct VCSession_s {
     toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
     void *vcb_h264_pts_user_data;
 
+    /* queue delay detection (H264 receiver) */
+    int32_t queue_delay_base_current; /* fastest frame in the current time window */
+    int32_t queue_delay_base_previous; /* fastest frame in the previous time window */
+    uint64_t queue_delay_window_start_ts; /* when the current time window started */
+    int32_t queue_delay_last[3]; /* queue delay in ms of the last 3 complete frames */
+    uint8_t queue_delay_last_index;
+    int32_t queue_delay_level; /* 0 = no queue, 1 = queue starts to grow, 2 = queue is long */
+    uint64_t queue_delay_level_ts; /* when queue_delay_level was last calculated */
+
     pthread_mutex_t queue_mutex[1];
 } VCSession;
 
@@ -19258,6 +19282,31 @@ struct ToxAVCall {
     uint32_t video_bit_rate_not_yet_set;
     uint32_t video_bit_rate_last_last_changed; // only for callback info
     uint32_t video_bit_rate_last_last_changed_cb_ts;
+
+    /* --- H264 bandwidth control (sender side), see h264_bw_on_report() in toxav.c --- */
+    uint64_t h264_bw_last_change_ts; /* when the bitrate was last lowered */
+    float h264_bw_loss_average; /* smoothed loss in percent */
+    uint64_t h264_bw_last_drain_ts; /* when the last drain was started */
+    uint64_t h264_bw_memory_ts; /* when h264_bw_working_rate was last set */
+    uint32_t h264_bw_working_rate; /* bitrate that the network could carry, 0 = not known */
+    uint32_t h264_bw_hold_ms; /* how long to stay below the working rate before trying more */
+    uint32_t h264_bw_rate_history[8]; /* the bitrate at the time of the last 8 reports (about 1.5 seconds) */
+    uint8_t h264_bw_rate_history_index;
+    bool h264_bw_draining; /* true: the bitrate is very low to empty the network queue */
+    bool h264_bw_ramping; /* true: going back up quickly after a drain */
+    int32_t h264_bw_prev_loss[2]; /* loss in percent of the 2 reports before the current one */
+    uint64_t h264_bw_last_report_ts; /* when the last loss report arrived */
+    uint64_t h264_bw_last_clean_report_ts; /* when the last report without loss arrived */
+    uint64_t h264_bw_last_silence_ts; /* when missing reports last lowered the bitrate */
+    uint64_t h264_bw_last_frame_ts; /* when we last sent a video frame */
+    uint32_t h264_bw_silence_count; /* how often missing reports lowered the bitrate since the last report */
+    uint64_t h264_bw_silence_extra_until_ts; /* until then wait longer before missing reports count */
+    bool h264_bw_silence_started_drain; /* true: the active drain was started by missing reports */
+    uint32_t h264_bw_saved_rate; /* the values from before missing reports lowered the bitrate */
+    uint32_t h264_bw_saved_working_rate;
+    uint32_t h264_bw_saved_hold_ms;
+    uint64_t h264_bw_saved_last_drain_ts;
+    uint64_t h264_bw_saved_memory_ts;
 
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
@@ -79583,6 +79632,7 @@ static int callback_end(void *toxav_inst, MSICall *call);
 static int callback_error(void *toxav_inst, MSICall *call);
 static int callback_capabilites(void *toxav_inst, MSICall *call);
 
+static void h264_bw_check_silence(ToxAVCall *call);
 static bool audio_bit_rate_invalid(uint32_t bit_rate);
 static bool video_bit_rate_invalid(uint32_t bit_rate);
 static bool invoke_call_state_callback(ToxAV *av, uint32_t friend_number, uint32_t state);
@@ -81143,6 +81193,8 @@ bool toxav_video_send_frame_age(ToxAV *av, uint32_t friend_number, uint16_t widt
     pthread_mutex_unlock(call->toxav_call_mutex);
 
     pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
     if ((call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP8)
             || (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP9)) {
@@ -81505,6 +81557,9 @@ bool toxav_video_send_frame_h264_age(ToxAV *av, uint32_t friend_number, uint16_t
 
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
 
+    pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+    pthread_mutex_unlock(call->toxav_call_mutex);
 
     if ((call->video_bit_rate_last_last_changed_cb_ts + 500) < current_time_monotonic(av->toxav_mono_time)) {
         if (call->video_bit_rate_last_last_changed != call->video_bit_rate) {
@@ -81630,6 +81685,500 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  * :: Internal
  *
  ******************************************************************************/
+/*
+ * ---------------------------------------------------------------------------
+ * H264 bandwidth control (sender side)
+ *
+ * Input:  the loss value of each report from the receiver (about 4 to 5 per second)
+ * Output: call->video_bit_rate
+ *
+ * Rules:
+ *  - no loss: raise the bitrate by 6%.
+ *  - some loss over a longer time: lower the bitrate by 15%, at most once per second.
+ *  - loss 40% or more: the network queue is long, or the video is late at the receiver.
+ *    "drain": go very low to empty the queue, then go back up quickly to the bitrate
+ *    that worked before. stay there for some seconds, then go up slowly.
+ *  - loss 20% or more: the queue starts to grow. go back to the bitrate that worked before.
+ *  - loss between 20% and 90% counts only when 2 of the last 3 reports had it.
+ *    1 bad report alone is most likely random packet loss.
+ *  - no reports at all: the receiver can not play any video. also "drain".
+ * ---------------------------------------------------------------------------
+ */
+#define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
+#define H264_BW_AVG_LOSS_CUT_PERCENT 5.0f // smoothed loss that lowers the bitrate
+#define H264_BW_AVG_LOSS_HOLD_PERCENT 2.0f // smoothed loss that stops raising the bitrate
+#define H264_BW_LOSS_SOFT_PERCENT 20 // the queue starts to grow
+#define H264_BW_LOSS_HARD_PERCENT 40 // the queue is long
+#define H264_BW_LOSS_REAL_PERCENT 75 // more than the receiver reports for a queue alone
+#define H264_BW_LOSS_LATE_PERCENT 90 // the video is late at the receiver
+#define H264_BW_HOLD_MIN_MS 3000 // stay below the working rate at least this long
+#define H264_BW_HOLD_MAX_MS 16000
+#define H264_BW_DRAIN_AGAIN_MS 20000 // 2 drains inside of this time: use a longer hold time
+#define H264_BW_MEMORY_MS 60000 // how long the working rate is remembered
+#define H264_BW_SILENCE_BASE_MS 1000 // no report for this long means "silence"
+#define H264_BW_SILENCE_REPEAT_MS 500 // go down again when the silence goes on for this long
+#define H264_BW_SILENCE_ARMED_MS 5000 // only when a report without loss came in this time before
+#define H264_BW_SILENCE_FALSE_ALARM_MS 400 // a clean report this soon after "silence" means: false alarm
+#define H264_BW_SILENCE_EXTRA_MS 1000 // after a false alarm wait this much longer ...
+#define H264_BW_SILENCE_EXTRA_TIME_MS 30000 // ... for this long
+
+/* return true if the H264 bandwidth control is in charge of this call */
+static bool h264_bw_is_used(const ToxAVCall *call)
+{
+    if (call->video == NULL)
+    {
+        return false;
+    }
+
+    if (call->video_bit_rate == 0)
+    {
+        // video sending is turned off
+        return false;
+    }
+
+    if (call->video->video_bitrate_autoset == 0)
+    {
+        // client does not want bitrate autoset
+        return false;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H264)
+    {
+        return true;
+    }
+
+    if (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_H265)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+/* set a new video bitrate, and keep it inside of the allowed range */
+static void h264_bw_set_rate(ToxAVCall *call, uint32_t new_rate)
+{
+    if (new_rate < VIDEO_BITRATE_MIN_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MIN_AUTO_VALUE_H264;
+    }
+    else if (new_rate > VIDEO_BITRATE_MAX_AUTO_VALUE_H264)
+    {
+        new_rate = VIDEO_BITRATE_MAX_AUTO_VALUE_H264;
+    }
+
+    if (new_rate > (uint32_t)call->video->video_max_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_max_bitrate;
+    }
+
+    if (new_rate < (uint32_t)call->video->video_min_bitrate)
+    {
+        new_rate = (uint32_t)call->video->video_min_bitrate;
+    }
+
+    call->video_bit_rate = new_rate;
+    call->video_bit_rate_not_yet_set = new_rate;
+}
+
+/*
+ * start a drain: go down to 30% of the bitrate that we think the network can carry.
+ * the network queue gets empty quickly that way.
+ */
+static void h264_bw_start_drain(ToxAVCall *call, uint64_t now_ms, uint32_t working_rate)
+{
+    if (!call->h264_bw_draining)
+    {
+        if ((call->h264_bw_last_drain_ts != 0)
+                && ((now_ms - call->h264_bw_last_drain_ts) < H264_BW_DRAIN_AGAIN_MS))
+        {
+            // 2 drains shortly after another: wait longer before trying a higher bitrate again
+            call->h264_bw_hold_ms = call->h264_bw_hold_ms * 2;
+
+            if (call->h264_bw_hold_ms > H264_BW_HOLD_MAX_MS)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MAX_MS;
+            }
+        }
+        else
+        {
+            call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+        }
+
+        call->h264_bw_last_drain_ts = now_ms;
+    }
+
+    call->h264_bw_working_rate = working_rate;
+    call->h264_bw_memory_ts = now_ms;
+    call->h264_bw_draining = true;
+    call->h264_bw_ramping = false;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (working_rate * 3) / 10);
+}
+
+/* a drain is active and the problem is still there: go down more */
+static void h264_bw_drain_more(ToxAVCall *call, uint64_t now_ms)
+{
+    call->h264_bw_working_rate = (call->h264_bw_working_rate * 8) / 10;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (call->h264_bw_working_rate * 3) / 10);
+}
+
+/* go up by 25%, but not higher than 85% of the working rate. return true if there was room to go up */
+static bool h264_bw_ramp_step(ToxAVCall *call)
+{
+    const uint32_t target = (call->h264_bw_working_rate * 85) / 100;
+
+    if ((call->video_bit_rate + 1) >= target)
+    {
+        return false;
+    }
+
+    uint32_t new_rate = (call->video_bit_rate * 125) / 100;
+
+    if (new_rate > target)
+    {
+        new_rate = target;
+    }
+
+    h264_bw_set_rate(call, new_rate);
+    return true;
+}
+
+/*
+ * a loss report arrived from the receiver.
+ * loss: 0.0 = nothing lost, 1.0 = everything lost
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_on_report(ToxAVCall *call, float loss)
+{
+    // make sure that a broken value can do no harm
+    if (!(loss >= 0.0f))
+    {
+        loss = 0.0f;
+    }
+    else if (loss > 1.0f)
+    {
+        loss = 1.0f;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint32_t rate = call->video_bit_rate;
+    const int32_t loss_percent = (int32_t)(loss * 100.0f);
+    const bool first_after_silence = (call->h264_bw_silence_count > 0);
+    const bool silence_was_false_alarm = (call->h264_bw_silence_count == 1)
+                                         && call->h264_bw_silence_started_drain
+                                         && (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+                                         && ((now_ms - call->h264_bw_last_silence_ts) < H264_BW_SILENCE_FALSE_ALARM_MS);
+
+    call->h264_bw_last_report_ts = now_ms;
+    call->h264_bw_silence_count = 0;
+
+    if (silence_was_false_alarm)
+    {
+        // a report came right after we lowered the bitrate and it shows no loss:
+        // only some reports got lost on the way. undo everything, and wait longer the next time
+        call->h264_bw_draining = false;
+        call->h264_bw_ramping = false;
+        call->h264_bw_working_rate = call->h264_bw_saved_working_rate;
+        call->h264_bw_hold_ms = call->h264_bw_saved_hold_ms;
+        call->h264_bw_last_drain_ts = call->h264_bw_saved_last_drain_ts;
+        call->h264_bw_memory_ts = call->h264_bw_saved_memory_ts;
+        call->h264_bw_last_change_ts = now_ms;
+        call->h264_bw_last_clean_report_ts = now_ms;
+        call->h264_bw_silence_extra_until_ts = now_ms + H264_BW_SILENCE_EXTRA_TIME_MS;
+        h264_bw_set_rate(call, call->h264_bw_saved_rate);
+        return;
+    }
+
+    if (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+    {
+        call->h264_bw_last_clean_report_ts = now_ms;
+    }
+
+    if (first_after_silence)
+    {
+        // this report is about the time when we already had lowered the bitrate. do not use it
+        call->h264_bw_loss_average = 0.0f;
+        return;
+    }
+
+    call->h264_bw_loss_average = (call->h264_bw_loss_average * 0.7f) + ((float)loss_percent * 0.3f);
+
+    // count how many of the last 3 reports (with this one) had a high loss
+    int high_loss_reports = 0;
+
+    if (loss_percent >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[0] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[1] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    call->h264_bw_prev_loss[1] = call->h264_bw_prev_loss[0];
+    call->h264_bw_prev_loss[0] = loss_percent;
+
+    const uint64_t ms_since_change = now_ms - call->h264_bw_last_change_ts;
+
+    // the bitrate that we used about 1.5 seconds ago. the network could most likely carry that
+    uint32_t older_rate = call->h264_bw_rate_history[call->h264_bw_rate_history_index];
+
+    if ((older_rate == 0) || (older_rate > rate))
+    {
+        older_rate = rate;
+    }
+
+    call->h264_bw_rate_history[call->h264_bw_rate_history_index] = rate;
+    call->h264_bw_rate_history_index = (call->h264_bw_rate_history_index + 1) % 8;
+
+    // ---------- a drain is active ----------
+    if (call->h264_bw_draining)
+    {
+        if ((loss_percent < H264_BW_LOSS_CLEAN_PERCENT) && (ms_since_change >= 400))
+        {
+            // the queue is empty again: go back up quickly
+            call->h264_bw_draining = false;
+            call->h264_bw_ramping = true;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_ramp_step(call);
+        }
+        else if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (ms_since_change >= 1000))
+        {
+            h264_bw_drain_more(call, now_ms);
+        }
+
+        return;
+    }
+
+    // ---------- 1 bad report alone ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_LATE_PERCENT)
+            && (high_loss_reports < 2))
+    {
+        // this is most likely random packet loss: wait for the next report
+        return;
+    }
+
+    // ---------- the queue starts to grow ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_HARD_PERCENT))
+    {
+        if (call->h264_bw_ramping || (ms_since_change >= 400))
+        {
+            // go down by 15%, or back to the bitrate from 1.5 seconds ago if that is lower
+            uint32_t new_rate = (rate * 85) / 100;
+
+            if (((older_rate * 95) / 100) < new_rate)
+            {
+                new_rate = (older_rate * 95) / 100;
+            }
+
+            const bool memory_is_old = (call->h264_bw_memory_ts == 0)
+                                       || ((now_ms - call->h264_bw_memory_ts) > H264_BW_MEMORY_MS);
+            const uint32_t new_working_rate = (new_rate * 10) / 9;
+
+            if (call->h264_bw_ramping || memory_is_old || (call->h264_bw_working_rate == 0)
+                    || (new_working_rate < call->h264_bw_working_rate))
+            {
+                call->h264_bw_working_rate = new_working_rate;
+            }
+
+            if (call->h264_bw_hold_ms == 0)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+            }
+
+            call->h264_bw_ramping = false;
+            call->h264_bw_memory_ts = now_ms;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, new_rate);
+        }
+
+        return;
+    }
+
+    // ---------- the queue is long, or the video is already late: drain ----------
+    if (loss_percent >= H264_BW_LOSS_HARD_PERCENT)
+    {
+        if (ms_since_change >= 500)
+        {
+            uint32_t working_rate;
+
+            if (loss_percent >= H264_BW_LOSS_LATE_PERCENT)
+            {
+                // this loss value is not real, it only says "late". guess 70% of the older bitrate
+                working_rate = (older_rate * 7) / 10;
+            }
+            else if (loss_percent >= H264_BW_LOSS_REAL_PERCENT)
+            {
+                // so much is really lost: the network got a lot slower. guess 50% of the older bitrate
+                working_rate = older_rate / 2;
+            }
+            else
+            {
+                // most likely the receiver tells us about a long queue: the older bitrate was ok
+                working_rate = older_rate;
+            }
+
+            if (working_rate < ((rate * 3) / 10))
+            {
+                working_rate = (rate * 3) / 10;
+            }
+
+            h264_bw_start_drain(call, now_ms, working_rate);
+            call->h264_bw_loss_average = 0.0f;
+        }
+
+        return;
+    }
+
+    // ---------- some loss over a longer time ----------
+    if (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_CUT_PERCENT)
+    {
+        if (ms_since_change >= 1000)
+        {
+            call->h264_bw_ramping = false;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, (rate * 85) / 100);
+        }
+
+        return;
+    }
+
+    if ((loss_percent >= H264_BW_LOSS_CLEAN_PERCENT)
+            || (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_HOLD_PERCENT))
+    {
+        // not clean enough to raise the bitrate
+        return;
+    }
+
+    // ---------- no loss: raise the bitrate ----------
+    if (call->h264_bw_ramping)
+    {
+        if (h264_bw_ramp_step(call))
+        {
+            return;
+        }
+
+        // arrived at 85% of the working rate
+        call->h264_bw_ramping = false;
+        call->h264_bw_last_change_ts = now_ms;
+        return;
+    }
+
+    if (ms_since_change < 500)
+    {
+        return;
+    }
+
+    uint32_t step = (rate * 6) / 100;
+
+    if (step < 20)
+    {
+        step = 20;
+    }
+
+    const bool have_memory = (call->h264_bw_working_rate > 0) && (call->h264_bw_memory_ts != 0)
+                             && ((now_ms - call->h264_bw_memory_ts) < H264_BW_MEMORY_MS);
+
+    if (have_memory && (rate < ((call->h264_bw_working_rate * 115) / 100)))
+    {
+        // near the bitrate where the last problem was: wait, then go up slowly
+        if (ms_since_change < call->h264_bw_hold_ms)
+        {
+            return;
+        }
+
+        step = rate / 100;
+
+        if (step < 4)
+        {
+            step = 4;
+        }
+    }
+
+    h264_bw_set_rate(call, rate + step);
+}
+
+/*
+ * check if the reports from the receiver stopped. call this for every video frame that is sent.
+ * when the receiver can not play any video (because it is late) it also sends no reports.
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_check_silence(ToxAVCall *call)
+{
+    if (!h264_bw_is_used(call))
+    {
+        return;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint64_t frame_gap_ms = now_ms - call->h264_bw_last_frame_ts;
+    call->h264_bw_last_frame_ts = now_ms;
+
+    if (frame_gap_ms > 300)
+    {
+        // we did not send video for some time, so there was nothing to report. start to wait again
+        call->h264_bw_last_report_ts = now_ms;
+        return;
+    }
+
+    if ((call->h264_bw_last_clean_report_ts == 0)
+            || ((now_ms - call->h264_bw_last_clean_report_ts) > H264_BW_SILENCE_ARMED_MS))
+    {
+        // only a receiver that sends reports all the time can be "silent"
+        return;
+    }
+
+    // at a low frame rate the reports come less often
+    uint64_t silence_limit_ms = H264_BW_SILENCE_BASE_MS + (3 * frame_gap_ms);
+
+    if (now_ms < call->h264_bw_silence_extra_until_ts)
+    {
+        // reports got lost on the way a short time ago
+        silence_limit_ms = silence_limit_ms + H264_BW_SILENCE_EXTRA_MS;
+    }
+
+    if ((now_ms - call->h264_bw_last_report_ts) <= silence_limit_ms)
+    {
+        return;
+    }
+
+    if ((now_ms - call->h264_bw_last_silence_ts) <= H264_BW_SILENCE_REPEAT_MS)
+    {
+        return;
+    }
+
+    call->h264_bw_last_silence_ts = now_ms;
+    call->h264_bw_silence_count++;
+
+    if (!call->h264_bw_draining)
+    {
+        // remember the values, in case this turns out to be a false alarm
+        call->h264_bw_saved_rate = call->video_bit_rate;
+        call->h264_bw_saved_working_rate = call->h264_bw_working_rate;
+        call->h264_bw_saved_hold_ms = call->h264_bw_hold_ms;
+        call->h264_bw_saved_last_drain_ts = call->h264_bw_last_drain_ts;
+        call->h264_bw_saved_memory_ts = call->h264_bw_memory_ts;
+        call->h264_bw_silence_started_drain = true;
+        h264_bw_start_drain(call, now_ms, (call->video_bit_rate * 7) / 10);
+    }
+    else
+    {
+        call->h264_bw_silence_started_drain = false;
+        h264_bw_drain_more(call, now_ms);
+    }
+}
+
 void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *user_data)
 {
     if (!user_data)
@@ -81649,6 +82198,14 @@ void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *u
 
     pthread_mutex_lock(call->toxav_call_mutex);
     if (call->active == 0) {
+        pthread_mutex_unlock(call->toxav_call_mutex);
+        return;
+    }
+
+    if (h264_bw_is_used(call))
+    {
+        // HINT: H264 has its own bandwidth control. it only needs this mutex, so no report gets lost
+        h264_bw_on_report(call, loss);
         pthread_mutex_unlock(call->toxav_call_mutex);
         return;
     }
@@ -84086,6 +84643,93 @@ int video_send_custom_lossless_packet(Tox *tox, int32_t friendnumber, const uint
     return -1;
 }
 
+/*
+ * Calculate how long the network queue is, from 1 complete incoming H264 frame.
+ * The result is saved in vc->queue_delay_level
+ *
+ * now_ms: our clock, when the frame arrived
+ * frame_record_timestamp: clock of the sender, when the frame was recorded
+ */
+static void video_queue_delay_update(VCSession *vc, uint64_t now_ms, uint32_t frame_record_timestamp)
+{
+    // the 2 clocks are from different computers, so only changes of this value have a meaning
+    const int32_t delay = (int32_t)((uint32_t)now_ms - frame_record_timestamp);
+
+    if (vc->queue_delay_window_start_ts == 0)
+    {
+        // first frame of this call
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_base_previous = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    if ((now_ms - vc->queue_delay_window_start_ts) > VIDEO_QUEUE_DELAY_BASE_WINDOW_MS)
+    {
+        // start a new time window, and keep the old one
+        vc->queue_delay_base_previous = vc->queue_delay_base_current;
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    if (delay < vc->queue_delay_base_current)
+    {
+        vc->queue_delay_base_current = delay;
+    }
+
+    // the fastest frame of both time windows means "no queue"
+    int32_t base = vc->queue_delay_base_current;
+
+    if (vc->queue_delay_base_previous < base)
+    {
+        base = vc->queue_delay_base_previous;
+    }
+
+    vc->queue_delay_last[vc->queue_delay_last_index] = delay - base;
+    vc->queue_delay_last_index = (vc->queue_delay_last_index + 1) % 3;
+
+    // use the smallest value of the last 3 frames, so that 1 slow frame alone does nothing
+    int32_t queue_delay = vc->queue_delay_last[0];
+
+    for (int i = 1; i < 3; i++)
+    {
+        if (vc->queue_delay_last[i] < queue_delay)
+        {
+            queue_delay = vc->queue_delay_last[i];
+        }
+    }
+
+    if (queue_delay > VIDEO_QUEUE_DELAY_HARD_MS)
+    {
+        vc->queue_delay_level = 2;
+    }
+    else if (queue_delay > VIDEO_QUEUE_DELAY_SOFT_MS)
+    {
+        vc->queue_delay_level = 1;
+    }
+    else
+    {
+        vc->queue_delay_level = 0;
+    }
+
+    vc->queue_delay_level_ts = now_ms;
+}
+
+/*
+ * return the current queue delay level: 0 = no queue, 1 = queue starts to grow, 2 = queue is long
+ */
+static int32_t video_queue_delay_level_get(VCSession *vc)
+{
+    const uint64_t now_ms = current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms - vc->queue_delay_level_ts) > VIDEO_QUEUE_DELAY_VALID_MS)
+    {
+        // too old, we do not know the queue delay now
+        return 0;
+    }
+
+    return vc->queue_delay_level;
+}
+
 VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t friend_number,
                   toxav_video_receive_frame_cb *cb, void *cb_data)
 {
@@ -84147,7 +84791,7 @@ VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t f
     vc->timestamp_difference_to_sender__for_video = 0;
     vc->timestamp_difference_adjustment = -450;
     vc->video_received_first_frame = 0;
-    vc->tsb_range_ms = 90; // video frames played with have this much jitter (in ms) to the time they should be played
+    vc->tsb_range_ms = VIDEO_LATE_PLAY_ALL_MS; // video frames played with have this much jitter (in ms) to the time they should be played
     vc->startup_video_timespan = 8000;
     vc->incoming_video_bitrate_last_changed = 0;
     vc->network_round_trip_time_last_cb_ts = 0;
@@ -84509,7 +85153,7 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         (vc->video_received_first_frame == 0) ||
         (vc->has_rountrip_time_ms == 0) ||
         (
-            (video_frame_diff > 1000) && (video_frame_diff < 10000))
+            (video_frame_diff > VIDEO_LATE_PLAY_ALL_MS) && (video_frame_diff < 10000))
         )
     {
         tsb_range_ms_used = UINT32_MAX;
@@ -84683,6 +85327,20 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
             vc->video_incoming_frame_orientation = TOXAV_CLIENT_INPUT_VIDEO_ORIENTATION_270;
         }
 
+        // HINT: tell the sender about a growing network queue, by adding lost bytes to the report
+        const int32_t queue_delay_level = video_queue_delay_level_get(vc);
+
+        if (queue_delay_level == 1)
+        {
+            // lost = 1/3 of received --> the sender sees about 25% loss
+            bwc_add_lost_v3(bwc, (header_v3_0->data_length_full / 3), true);
+        }
+        else if (queue_delay_level == 2)
+        {
+            // lost = received --> the sender sees about 50% loss
+            bwc_add_lost_v3(bwc, header_v3_0->data_length_full, true);
+        }
+
         bwc_add_recv(bwc, header_v3_0->data_length_full);
 
         if ((int32_t)header_v3_0->sequnum < (int32_t)vc->last_seen_fragment_seqnum) {
@@ -84718,6 +85376,25 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
                                            (int32_t)(vc->last_seen_fragment_seqnum + 1);
 
             LOGGER_API_DEBUG(tox, "missing some video frames: missing count=%d", (int)missing_frames_count);
+
+            // HINT: after a missing frame the H264 decoder shows nothing until the next keyframe.
+            //       so ask the sender for a keyframe now, but only once per second
+            const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
+
+            if ((missing_frames_count > 0)
+                    && ((now_ms_32 - vc->last_requested_keyframe_ts) > VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF))
+            {
+                uint8_t keyframe_request[2];
+                keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
+                keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
+
+                if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
+                {
+                    LOGGER_API_WARNING(tox, "could not send keyframe request");
+                }
+
+                vc->last_requested_keyframe_ts = now_ms_32;
+            }
 
 #define NORMAL_MISSING_FRAME_COUNT_TOLERANCE 1
 #define WHEN_SKIPPING_MISSING_FRAME_COUNT_TOLERANCE 2
@@ -84893,6 +85570,12 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
         return ret_value;
     } else {
         // no frame data available
+        if (video_queue_delay_level_get(vc) == 2)
+        {
+            // HINT: the queue is long and nothing can be played. the sender must know that now
+            bwc_add_lost_v3(bwc, 1000, true);
+        }
+
         if (removed_entries > 0) {
             LOGGER_API_WARNING(tox, "no frame read, but removed entries=%d", (int)removed_entries);
         }
@@ -84979,6 +85662,14 @@ int vc_queue_message(Mono_Time *mono_time, void *vcp, struct RTPMessage *msg)
     if ((header->flags & RTP_LARGE_FRAME) && header->pt == RTP_TYPE_VIDEO % 128) {
 
         vc->last_incoming_frame_ts = header_v3->frame_record_timestamp;
+
+        // HINT: only complete H264 frames with a real record timestamp can be used to measure the queue
+        if ((header->received_length_full == header->data_length_full)
+                && ((header->flags & RTP_ENCODER_HAS_RECORD_TIMESTAMP) != 0)
+                && ((header->flags & (RTP_ENCODER_IS_H264 | RTP_ENCODER_IS_H265)) != 0))
+        {
+            video_queue_delay_update(vc, current_time_monotonic(mono_time), (uint32_t)header->frame_record_timestamp);
+        }
 
         // give COMM data to client -------
         if ((vc->network_round_trip_time_last_cb_ts + 2000) < current_time_monotonic(mono_time)) {
