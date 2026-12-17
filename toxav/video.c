@@ -884,6 +884,13 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
                          (int)header_v3->received_length_full,
                          (int)full_data_len,
                          (double)percent_lost);
+
+            // HINT: a frame with missing parts breaks the picture of the H264 and H265
+            //       decoder until the next keyframe, so ask the sender for one
+            if ((h264_encoded_video_frame == 1) || (h265_encoded_video_frame == 1))
+            {
+                video_request_keyframe_limited(tox, vc);
+            }
         }
 
 
