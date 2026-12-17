@@ -84985,6 +84985,29 @@ void video_switch_decoder(VCSession *vc, TOXAV_ENCODER_CODEC_USED_VALUE decoder_
     }
 }
 
+/* ask the sender for a keyframe, but not more often than VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF */
+static void video_request_keyframe_limited(Tox *tox, VCSession *vc)
+{
+    const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms_32 - vc->last_requested_keyframe_ts) <= VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF)
+    {
+        // HINT: we asked a moment ago, so do not ask again yet
+        return;
+    }
+
+    uint8_t keyframe_request[2];
+    keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
+    keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
+
+    if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
+    {
+        LOGGER_API_WARNING(tox, "could not send keyframe request");
+    }
+
+    vc->last_requested_keyframe_ts = now_ms_32;
+}
+
 /* --- VIDEO DECODING happens here --- */
 /* --- VIDEO DECODING happens here --- */
 /* --- VIDEO DECODING happens here --- */
@@ -85391,21 +85414,9 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
 
             // HINT: after a missing frame the H264 decoder shows nothing until the next keyframe.
             //       so ask the sender for a keyframe now, but only once per second
-            const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
-
-            if ((missing_frames_count > 0)
-                    && ((now_ms_32 - vc->last_requested_keyframe_ts) > VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF))
+            if (missing_frames_count > 0)
             {
-                uint8_t keyframe_request[2];
-                keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
-                keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
-
-                if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
-                {
-                    LOGGER_API_WARNING(tox, "could not send keyframe request");
-                }
-
-                vc->last_requested_keyframe_ts = now_ms_32;
+                video_request_keyframe_limited(tox, vc);
             }
 
 #define NORMAL_MISSING_FRAME_COUNT_TOLERANCE 1
@@ -85482,6 +85493,13 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
                          (int)header_v3->received_length_full,
                          (int)full_data_len,
                          (double)percent_lost);
+
+            // HINT: a frame with missing parts breaks the picture of the H264 and H265
+            //       decoder until the next keyframe, so ask the sender for one
+            if ((h264_encoded_video_frame == 1) || (h265_encoded_video_frame == 1))
+            {
+                video_request_keyframe_limited(tox, vc);
+            }
         }
 
 
@@ -87819,7 +87837,9 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     param->bRepeatHeaders = 1;
     param->bAnnexB = 1;
     param->keyframeMax = 60; // every n-th frame is an I-frame
-    param->bIntraRefresh = 1;
+    // HINT: intra refresh never sends an IDR frame after the first one, so
+    //       a decoder that lost one frame can not recover. use real IDR frames.
+    param->bIntraRefresh = 0;
 
 
     // x265_param_parse(param, "fps", "20");
@@ -87836,7 +87856,15 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
     // x265_param_parse(param, "log-level", "debug");
 
     // printf("vc_init_encoder_h265:vc->h264_enc_bitrate = %d\n", (int)vc->h264_enc_bitrate);
-    uint32_t bit_rate_override = 800 * 1000;
+    // HINT: use the bitrate that the caller asked for (it was fixed to 800 kbit/s before)
+    uint32_t bit_rate_override = bit_rate;
+
+    if (bit_rate_override < 1000)
+    {
+        // HINT: x265 can not work with 0 kbit/s, so fall back to the default
+        bit_rate_override = VIDEO_BITRATE_INITIAL_VALUE_H264 * 1000;
+    }
+
     vc->h264_enc_bitrate = bit_rate_override;
     //******// param->bitrate = 
 
@@ -87856,7 +87884,8 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
         m_param->rc.bStrictCbr = 0;
     }
     */
-    // param->rc.rateControlMode = X265_RC_ABR;
+    // HINT: without this x265 stays in CRF mode and ignores the bitrate above
+    param->rc.rateControlMode = X265_RC_ABR;
     // param->rc.bStrictCbr = 1;
 
     // Range of values: an integer from 0 to 51
@@ -87879,6 +87908,12 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
 
     vc->h265_encoder = x265_encoder_open(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder=%p", (void *)vc->h265_encoder);
+
+    if (vc->h265_encoder == NULL)
+    {
+        // HINT: vc->av may be NULL here, so we can not use LOGGER_API_WARNING
+        printf("vc_init_encoder_h265: x265_encoder_open failed\n");
+    }
 
     x265_param_free(param);
     // LOGGER_API_WARNING(vc->av->tox, "H265 encoder:h265_encoder:ready");
@@ -87982,6 +88017,9 @@ static void vc_kill_encoder_h265(VCSession *vc)
 }
 #endif
 
+// the H265 encoder is only opened again, if the bitrate changed by at least this many percent
+#define H265_MIN_BITRATE_CHANGE_PERCENT 15
+
 int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
                                 uint16_t width, uint16_t height,
                                 int16_t kf_max_dist)
@@ -88004,17 +88042,20 @@ int vc_reconfigure_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
             (vc->h264_enc_bitrate != bit_rate))
     {
         // HINT: just bitrate has changed
-        // LOGGER_API_WARNING(vc->av->tox, "vc_reconfigure_encoder_h265:1:bit_rate = %d vc->h264_enc_bitrate = %d", (int)bit_rate, (int)vc->h264_enc_bitrate);
-        x265_param *param = x265_param_alloc();
-        x265_encoder_parameters(vc->h265_encoder, param);
+        // HINT: x265_encoder_reconfig() returned OK here, but the real bitrate did not
+        //       change. so the encoder is opened again (this also sends an IDR frame).
+        //       small changes are skipped, to not send an IDR frame all the time.
+        uint32_t old_rate = vc->h264_enc_bitrate;
+        uint32_t rate_diff = (bit_rate > old_rate) ? (bit_rate - old_rate) : (old_rate - bit_rate);
 
-        param->rc.bitrate = (int)(bit_rate / 1000);
-        param->rc.vbvBufferSize = 50 + (((int)(bit_rate / 1000)) * VIDEO_BUF_FACTOR_H264);
-        param->rc.vbvMaxBitrate = ((int)(bit_rate / 1000)) - 1;
+        if (((uint64_t)rate_diff * 100) < ((uint64_t)old_rate * H265_MIN_BITRATE_CHANGE_PERCENT))
+        {
+            // HINT: return early, so the old bitrate is kept and small changes add up
+            return 0;
+        }
 
-        int res = x265_encoder_reconfig(vc->h265_encoder, param);
-        // printf("x265 [****] x265_encoder_reconfig:res=%d bitrate=%d\n", (int)res, (int)(bit_rate / 1000));
-        x265_param_free(param);
+        vc_kill_encoder_h265(vc);
+        vc_init_encoder_h265(log, vc, bit_rate, width, height);
     }
     else
     {
@@ -88287,14 +88328,38 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
 
     LOGGER_API_DEBUG(av->tox, "encode_frame_h265:start");
 
+    if (call->video->h265_encoder == NULL)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:encoder is not open");
+        return 1;
+    }
+
     call->video->h265_in_pic->pts = (int64_t)(*video_frame_record_timestamp);
     LOGGER_API_DEBUG(av->tox, "X265:in_ts:%lu", (*video_frame_record_timestamp));
 
+    // HINT: the caller sets VPX_EFLAG_FORCE_KF when the friend asked for a
+    //       keyframe (or when the last keyframe is too old). x265 needs the
+    //       slice type to be set again for every single frame.
+    if ((vpx_encode_flags & VPX_EFLAG_FORCE_KF) > 0)
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_IDR;
+        call->video->last_sent_keyframe_ts = current_time_monotonic(av->toxav_mono_time);
+    }
+    else
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_AUTO;
+    }
 
     memcpy(call->video->h265_in_pic->planes[0], y, (width * height));
     memcpy(call->video->h265_in_pic->planes[1], u, (width / 2) * (height / 2));
     memcpy(call->video->h265_in_pic->planes[2], v, (width / 2) * (height / 2));
-    x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+    int encode_result = x265_encoder_encode(call->video->h265_encoder, h265_nals, &i_nal, call->video->h265_in_pic, call->video->h265_out_pic);
+
+    if (encode_result < 0)
+    {
+        LOGGER_API_WARNING(av->tox, "X265:x265_encoder_encode failed: %d", encode_result);
+        return 1;
+    }
 
     *video_frame_record_timestamp = (uint64_t)call->video->h265_out_pic->pts;
     LOGGER_API_DEBUG(av->tox, "X265:out_ts:%lu", (*video_frame_record_timestamp));
