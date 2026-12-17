@@ -51,6 +51,7 @@ static int callback_end(void *toxav_inst, MSICall *call);
 static int callback_error(void *toxav_inst, MSICall *call);
 static int callback_capabilites(void *toxav_inst, MSICall *call);
 
+static void h264_bw_check_silence(ToxAVCall *call);
 static bool audio_bit_rate_invalid(uint32_t bit_rate);
 static bool video_bit_rate_invalid(uint32_t bit_rate);
 static bool invoke_call_state_callback(ToxAV *av, uint32_t friend_number, uint32_t state);
@@ -1611,6 +1612,8 @@ bool toxav_video_send_frame_age(ToxAV *av, uint32_t friend_number, uint16_t widt
     pthread_mutex_unlock(call->toxav_call_mutex);
 
     pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
     if ((call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP8)
             || (call->video->video_encoder_coded_used == TOXAV_ENCODER_CODEC_USED_VP9)) {
@@ -1973,6 +1976,9 @@ bool toxav_video_send_frame_h264_age(ToxAV *av, uint32_t friend_number, uint16_t
 
     // HINT: auto switch encoder, if we got capabilities packet from friend ------
 
+    pthread_mutex_lock(call->toxav_call_mutex);
+    h264_bw_check_silence(call);
+    pthread_mutex_unlock(call->toxav_call_mutex);
 
     if ((call->video_bit_rate_last_last_changed_cb_ts + 500) < current_time_monotonic(av->toxav_mono_time)) {
         if (call->video_bit_rate_last_last_changed != call->video_bit_rate) {
@@ -2114,6 +2120,7 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  *  - loss 20% or more: the queue starts to grow. go back to the bitrate that worked before.
  *  - loss between 20% and 90% counts only when 2 of the last 3 reports had it.
  *    1 bad report alone is most likely random packet loss.
+ *  - no reports at all: the receiver can not play any video. also "drain".
  * ---------------------------------------------------------------------------
  */
 #define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
@@ -2127,6 +2134,9 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
 #define H264_BW_HOLD_MAX_MS 16000
 #define H264_BW_DRAIN_AGAIN_MS 20000 // 2 drains inside of this time: use a longer hold time
 #define H264_BW_MEMORY_MS 60000 // how long the working rate is remembered
+#define H264_BW_SILENCE_BASE_MS 1000 // no report for this long means "silence"
+#define H264_BW_SILENCE_REPEAT_MS 500 // go down again when the silence goes on for this long
+#define H264_BW_SILENCE_ARMED_MS 5000 // only when a report without loss came in this time before
 
 /* return true if the H264 bandwidth control is in charge of this call */
 static bool h264_bw_is_used(const ToxAVCall *call)
@@ -2271,6 +2281,22 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
     const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
     const uint32_t rate = call->video_bit_rate;
     const int32_t loss_percent = (int32_t)(loss * 100.0f);
+    const bool first_after_silence = (call->h264_bw_silence_count > 0);
+
+    call->h264_bw_last_report_ts = now_ms;
+    call->h264_bw_silence_count = 0;
+
+    if (loss_percent < H264_BW_LOSS_CLEAN_PERCENT)
+    {
+        call->h264_bw_last_clean_report_ts = now_ms;
+    }
+
+    if (first_after_silence)
+    {
+        // this report is about the time when we already had lowered the bitrate. do not use it
+        call->h264_bw_loss_average = 0.0f;
+        return;
+    }
 
     call->h264_bw_loss_average = (call->h264_bw_loss_average * 0.7f) + ((float)loss_percent * 0.3f);
 
@@ -2476,6 +2502,62 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
     }
 
     h264_bw_set_rate(call, rate + step);
+}
+
+/*
+ * check if the reports from the receiver stopped. call this for every video frame that is sent.
+ * when the receiver can not play any video (because it is late) it also sends no reports.
+ * must be called with call->toxav_call_mutex locked
+ */
+static void h264_bw_check_silence(ToxAVCall *call)
+{
+    if (!h264_bw_is_used(call))
+    {
+        return;
+    }
+
+    const uint64_t now_ms = current_time_monotonic(call->av->toxav_mono_time);
+    const uint64_t frame_gap_ms = now_ms - call->h264_bw_last_frame_ts;
+    call->h264_bw_last_frame_ts = now_ms;
+
+    if (frame_gap_ms > 300)
+    {
+        // we did not send video for some time, so there was nothing to report. start to wait again
+        call->h264_bw_last_report_ts = now_ms;
+        return;
+    }
+
+    if ((call->h264_bw_last_clean_report_ts == 0)
+            || ((now_ms - call->h264_bw_last_clean_report_ts) > H264_BW_SILENCE_ARMED_MS))
+    {
+        // only a receiver that sends reports all the time can be "silent"
+        return;
+    }
+
+    // at a low frame rate the reports come less often
+    uint64_t silence_limit_ms = H264_BW_SILENCE_BASE_MS + (3 * frame_gap_ms);
+
+    if ((now_ms - call->h264_bw_last_report_ts) <= silence_limit_ms)
+    {
+        return;
+    }
+
+    if ((now_ms - call->h264_bw_last_silence_ts) <= H264_BW_SILENCE_REPEAT_MS)
+    {
+        return;
+    }
+
+    call->h264_bw_last_silence_ts = now_ms;
+    call->h264_bw_silence_count++;
+
+    if (!call->h264_bw_draining)
+    {
+        h264_bw_start_drain(call, now_ms, (call->video_bit_rate * 7) / 10);
+    }
+    else
+    {
+        h264_bw_drain_more(call, now_ms);
+    }
 }
 
 void callback_bwc(BWController *bwc, uint32_t friend_number, float loss, void *user_data)
