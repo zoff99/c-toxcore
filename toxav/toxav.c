@@ -2111,6 +2111,7 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  *  - loss 40% or more: the network queue is long, or the video is late at the receiver.
  *    "drain": go very low to empty the queue, then go back up quickly to the bitrate
  *    that worked before. stay there for some seconds, then go up slowly.
+ *  - loss 20% or more: the queue starts to grow. go back to the bitrate that worked before.
  * ---------------------------------------------------------------------------
  */
 #define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
@@ -2299,6 +2300,44 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
         else if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (ms_since_change >= 1000))
         {
             h264_bw_drain_more(call, now_ms);
+        }
+
+        return;
+    }
+
+    // ---------- the queue starts to grow ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_HARD_PERCENT))
+    {
+        if (call->h264_bw_ramping || (ms_since_change >= 400))
+        {
+            // go down by 15%, or back to the bitrate from 1.5 seconds ago if that is lower
+            uint32_t new_rate = (rate * 85) / 100;
+
+            if (((older_rate * 95) / 100) < new_rate)
+            {
+                new_rate = (older_rate * 95) / 100;
+            }
+
+            const bool memory_is_old = (call->h264_bw_memory_ts == 0)
+                                       || ((now_ms - call->h264_bw_memory_ts) > H264_BW_MEMORY_MS);
+            const uint32_t new_working_rate = (new_rate * 10) / 9;
+
+            if (call->h264_bw_ramping || memory_is_old || (call->h264_bw_working_rate == 0)
+                    || (new_working_rate < call->h264_bw_working_rate))
+            {
+                call->h264_bw_working_rate = new_working_rate;
+            }
+
+            if (call->h264_bw_hold_ms == 0)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+            }
+
+            call->h264_bw_ramping = false;
+            call->h264_bw_memory_ts = now_ms;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_set_rate(call, new_rate);
         }
 
         return;
