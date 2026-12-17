@@ -376,6 +376,29 @@ void video_switch_decoder(VCSession *vc, TOXAV_ENCODER_CODEC_USED_VALUE decoder_
     }
 }
 
+/* ask the sender for a keyframe, but not more often than VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF */
+static void video_request_keyframe_limited(Tox *tox, VCSession *vc)
+{
+    const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
+
+    if ((now_ms_32 - vc->last_requested_keyframe_ts) <= VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF)
+    {
+        // HINT: we asked a moment ago, so do not ask again yet
+        return;
+    }
+
+    uint8_t keyframe_request[2];
+    keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
+    keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
+
+    if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
+    {
+        LOGGER_API_WARNING(tox, "could not send keyframe request");
+    }
+
+    vc->last_requested_keyframe_ts = now_ms_32;
+}
+
 /* --- VIDEO DECODING happens here --- */
 /* --- VIDEO DECODING happens here --- */
 /* --- VIDEO DECODING happens here --- */
@@ -782,21 +805,9 @@ uint8_t vc_iterate(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_t *a
 
             // HINT: after a missing frame the H264 decoder shows nothing until the next keyframe.
             //       so ask the sender for a keyframe now, but only once per second
-            const uint32_t now_ms_32 = (uint32_t)current_time_monotonic(vc->av->toxav_mono_time);
-
-            if ((missing_frames_count > 0)
-                    && ((now_ms_32 - vc->last_requested_keyframe_ts) > VIDEO_MIN_REQUEST_KEYFRAME_INTERVAL_MS_FOR_KF))
+            if (missing_frames_count > 0)
             {
-                uint8_t keyframe_request[2];
-                keyframe_request[0] = PACKET_TOXAV_COMM_CHANNEL;
-                keyframe_request[1] = PACKET_TOXAV_COMM_CHANNEL_REQUEST_KEYFRAME;
-
-                if (video_send_custom_lossless_packet(tox, vc->friend_number, keyframe_request, 2) != 0)
-                {
-                    LOGGER_API_WARNING(tox, "could not send keyframe request");
-                }
-
-                vc->last_requested_keyframe_ts = now_ms_32;
+                video_request_keyframe_limited(tox, vc);
             }
 
 #define NORMAL_MISSING_FRAME_COUNT_TOLERANCE 1
