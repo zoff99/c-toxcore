@@ -2112,6 +2112,8 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  *    "drain": go very low to empty the queue, then go back up quickly to the bitrate
  *    that worked before. stay there for some seconds, then go up slowly.
  *  - loss 20% or more: the queue starts to grow. go back to the bitrate that worked before.
+ *  - loss between 20% and 90% counts only when 2 of the last 3 reports had it.
+ *    1 bad report alone is most likely random packet loss.
  * ---------------------------------------------------------------------------
  */
 #define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
@@ -2272,6 +2274,27 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
 
     call->h264_bw_loss_average = (call->h264_bw_loss_average * 0.7f) + ((float)loss_percent * 0.3f);
 
+    // count how many of the last 3 reports (with this one) had a high loss
+    int high_loss_reports = 0;
+
+    if (loss_percent >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[0] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    if (call->h264_bw_prev_loss[1] >= H264_BW_LOSS_SOFT_PERCENT)
+    {
+        high_loss_reports++;
+    }
+
+    call->h264_bw_prev_loss[1] = call->h264_bw_prev_loss[0];
+    call->h264_bw_prev_loss[0] = loss_percent;
+
     const uint64_t ms_since_change = now_ms - call->h264_bw_last_change_ts;
 
     // the bitrate that we used about 1.5 seconds ago. the network could most likely carry that
@@ -2302,6 +2325,14 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
             h264_bw_drain_more(call, now_ms);
         }
 
+        return;
+    }
+
+    // ---------- 1 bad report alone ----------
+    if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (loss_percent < H264_BW_LOSS_LATE_PERCENT)
+            && (high_loss_reports < 2))
+    {
+        // this is most likely random packet loss: wait for the next report
         return;
     }
 

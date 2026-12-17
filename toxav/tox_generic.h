@@ -123,6 +123,7 @@ struct ToxAVCall {
     uint8_t h264_bw_rate_history_index;
     bool h264_bw_draining; /* true: the bitrate is very low to empty the network queue */
     bool h264_bw_ramping; /* true: going back up quickly after a drain */
+    int32_t h264_bw_prev_loss[2]; /* loss in percent of the 2 reports before the current one */
 
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
