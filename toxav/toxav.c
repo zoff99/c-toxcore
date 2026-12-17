@@ -2108,11 +2108,22 @@ void toxav_callback_video_receive_frame_h264_pts(ToxAV *av, toxav_video_receive_
  * Rules:
  *  - no loss: raise the bitrate by 6%.
  *  - some loss over a longer time: lower the bitrate by 15%, at most once per second.
+ *  - loss 40% or more: the network queue is long, or the video is late at the receiver.
+ *    "drain": go very low to empty the queue, then go back up quickly to the bitrate
+ *    that worked before. stay there for some seconds, then go up slowly.
  * ---------------------------------------------------------------------------
  */
 #define H264_BW_LOSS_CLEAN_PERCENT 2 // below this a report counts as "no loss"
 #define H264_BW_AVG_LOSS_CUT_PERCENT 5.0f // smoothed loss that lowers the bitrate
 #define H264_BW_AVG_LOSS_HOLD_PERCENT 2.0f // smoothed loss that stops raising the bitrate
+#define H264_BW_LOSS_SOFT_PERCENT 20 // the queue starts to grow
+#define H264_BW_LOSS_HARD_PERCENT 40 // the queue is long
+#define H264_BW_LOSS_REAL_PERCENT 75 // more than the receiver reports for a queue alone
+#define H264_BW_LOSS_LATE_PERCENT 90 // the video is late at the receiver
+#define H264_BW_HOLD_MIN_MS 3000 // stay below the working rate at least this long
+#define H264_BW_HOLD_MAX_MS 16000
+#define H264_BW_DRAIN_AGAIN_MS 20000 // 2 drains inside of this time: use a longer hold time
+#define H264_BW_MEMORY_MS 60000 // how long the working rate is remembered
 
 /* return true if the H264 bandwidth control is in charge of this call */
 static bool h264_bw_is_used(const ToxAVCall *call)
@@ -2174,6 +2185,70 @@ static void h264_bw_set_rate(ToxAVCall *call, uint32_t new_rate)
 }
 
 /*
+ * start a drain: go down to 30% of the bitrate that we think the network can carry.
+ * the network queue gets empty quickly that way.
+ */
+static void h264_bw_start_drain(ToxAVCall *call, uint64_t now_ms, uint32_t working_rate)
+{
+    if (!call->h264_bw_draining)
+    {
+        if ((call->h264_bw_last_drain_ts != 0)
+                && ((now_ms - call->h264_bw_last_drain_ts) < H264_BW_DRAIN_AGAIN_MS))
+        {
+            // 2 drains shortly after another: wait longer before trying a higher bitrate again
+            call->h264_bw_hold_ms = call->h264_bw_hold_ms * 2;
+
+            if (call->h264_bw_hold_ms > H264_BW_HOLD_MAX_MS)
+            {
+                call->h264_bw_hold_ms = H264_BW_HOLD_MAX_MS;
+            }
+        }
+        else
+        {
+            call->h264_bw_hold_ms = H264_BW_HOLD_MIN_MS;
+        }
+
+        call->h264_bw_last_drain_ts = now_ms;
+    }
+
+    call->h264_bw_working_rate = working_rate;
+    call->h264_bw_memory_ts = now_ms;
+    call->h264_bw_draining = true;
+    call->h264_bw_ramping = false;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (working_rate * 3) / 10);
+}
+
+/* a drain is active and the problem is still there: go down more */
+static void h264_bw_drain_more(ToxAVCall *call, uint64_t now_ms)
+{
+    call->h264_bw_working_rate = (call->h264_bw_working_rate * 8) / 10;
+    call->h264_bw_last_change_ts = now_ms;
+    h264_bw_set_rate(call, (call->h264_bw_working_rate * 3) / 10);
+}
+
+/* go up by 25%, but not higher than 85% of the working rate. return true if there was room to go up */
+static bool h264_bw_ramp_step(ToxAVCall *call)
+{
+    const uint32_t target = (call->h264_bw_working_rate * 85) / 100;
+
+    if ((call->video_bit_rate + 1) >= target)
+    {
+        return false;
+    }
+
+    uint32_t new_rate = (call->video_bit_rate * 125) / 100;
+
+    if (new_rate > target)
+    {
+        new_rate = target;
+    }
+
+    h264_bw_set_rate(call, new_rate);
+    return true;
+}
+
+/*
  * a loss report arrived from the receiver.
  * loss: 0.0 = nothing lost, 1.0 = everything lost
  * must be called with call->toxav_call_mutex locked
@@ -2198,11 +2273,78 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
 
     const uint64_t ms_since_change = now_ms - call->h264_bw_last_change_ts;
 
+    // the bitrate that we used about 1.5 seconds ago. the network could most likely carry that
+    uint32_t older_rate = call->h264_bw_rate_history[call->h264_bw_rate_history_index];
+
+    if ((older_rate == 0) || (older_rate > rate))
+    {
+        older_rate = rate;
+    }
+
+    call->h264_bw_rate_history[call->h264_bw_rate_history_index] = rate;
+    call->h264_bw_rate_history_index = (call->h264_bw_rate_history_index + 1) % 8;
+
+    // ---------- a drain is active ----------
+    if (call->h264_bw_draining)
+    {
+        if ((loss_percent < H264_BW_LOSS_CLEAN_PERCENT) && (ms_since_change >= 400))
+        {
+            // the queue is empty again: go back up quickly
+            call->h264_bw_draining = false;
+            call->h264_bw_ramping = true;
+            call->h264_bw_last_change_ts = now_ms;
+            call->h264_bw_loss_average = 0.0f;
+            h264_bw_ramp_step(call);
+        }
+        else if ((loss_percent >= H264_BW_LOSS_SOFT_PERCENT) && (ms_since_change >= 1000))
+        {
+            h264_bw_drain_more(call, now_ms);
+        }
+
+        return;
+    }
+
+    // ---------- the queue is long, or the video is already late: drain ----------
+    if (loss_percent >= H264_BW_LOSS_HARD_PERCENT)
+    {
+        if (ms_since_change >= 500)
+        {
+            uint32_t working_rate;
+
+            if (loss_percent >= H264_BW_LOSS_LATE_PERCENT)
+            {
+                // this loss value is not real, it only says "late". guess 70% of the older bitrate
+                working_rate = (older_rate * 7) / 10;
+            }
+            else if (loss_percent >= H264_BW_LOSS_REAL_PERCENT)
+            {
+                // so much is really lost: the network got a lot slower. guess 50% of the older bitrate
+                working_rate = older_rate / 2;
+            }
+            else
+            {
+                // most likely the receiver tells us about a long queue: the older bitrate was ok
+                working_rate = older_rate;
+            }
+
+            if (working_rate < ((rate * 3) / 10))
+            {
+                working_rate = (rate * 3) / 10;
+            }
+
+            h264_bw_start_drain(call, now_ms, working_rate);
+            call->h264_bw_loss_average = 0.0f;
+        }
+
+        return;
+    }
+
     // ---------- some loss over a longer time ----------
     if (call->h264_bw_loss_average >= H264_BW_AVG_LOSS_CUT_PERCENT)
     {
         if (ms_since_change >= 1000)
         {
+            call->h264_bw_ramping = false;
             call->h264_bw_last_change_ts = now_ms;
             call->h264_bw_loss_average = 0.0f;
             h264_bw_set_rate(call, (rate * 85) / 100);
@@ -2219,6 +2361,19 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
     }
 
     // ---------- no loss: raise the bitrate ----------
+    if (call->h264_bw_ramping)
+    {
+        if (h264_bw_ramp_step(call))
+        {
+            return;
+        }
+
+        // arrived at 85% of the working rate
+        call->h264_bw_ramping = false;
+        call->h264_bw_last_change_ts = now_ms;
+        return;
+    }
+
     if (ms_since_change < 500)
     {
         return;
@@ -2229,6 +2384,25 @@ static void h264_bw_on_report(ToxAVCall *call, float loss)
     if (step < 20)
     {
         step = 20;
+    }
+
+    const bool have_memory = (call->h264_bw_working_rate > 0) && (call->h264_bw_memory_ts != 0)
+                             && ((now_ms - call->h264_bw_memory_ts) < H264_BW_MEMORY_MS);
+
+    if (have_memory && (rate < ((call->h264_bw_working_rate * 115) / 100)))
+    {
+        // near the bitrate where the last problem was: wait, then go up slowly
+        if (ms_since_change < call->h264_bw_hold_ms)
+        {
+            return;
+        }
+
+        step = rate / 100;
+
+        if (step < 4)
+        {
+            step = 4;
+        }
     }
 
     h264_bw_set_rate(call, rate + step);

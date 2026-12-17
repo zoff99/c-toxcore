@@ -115,6 +115,14 @@ struct ToxAVCall {
     /* --- H264 bandwidth control (sender side), see h264_bw_on_report() in toxav.c --- */
     uint64_t h264_bw_last_change_ts; /* when the bitrate was last lowered */
     float h264_bw_loss_average; /* smoothed loss in percent */
+    uint64_t h264_bw_last_drain_ts; /* when the last drain was started */
+    uint64_t h264_bw_memory_ts; /* when h264_bw_working_rate was last set */
+    uint32_t h264_bw_working_rate; /* bitrate that the network could carry, 0 = not known */
+    uint32_t h264_bw_hold_ms; /* how long to stay below the working rate before trying more */
+    uint32_t h264_bw_rate_history[8]; /* the bitrate at the time of the last 8 reports (about 1.5 seconds) */
+    uint8_t h264_bw_rate_history_index;
+    bool h264_bw_draining; /* true: the bitrate is very low to empty the network queue */
+    bool h264_bw_ramping; /* true: going back up quickly after a drain */
 
     uint64_t last_incoming_video_frame_rtimestamp;
     uint64_t last_incoming_video_frame_ltimestamp;
