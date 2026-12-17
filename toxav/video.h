@@ -191,6 +191,10 @@ typedef struct VCSession_s {
     int h265_enc_width;
     int h265_enc_height;
     int h265_enc_fps; // frames per second that x265 was told (0 = not set yet, 20 is used)
+    float h265_fps_interval_ms; // smoothed time between two frames from the client
+    uint64_t h265_fps_last_frame_ts; // when the last frame came in
+    uint64_t h265_fps_last_change_ts; // when the encoder was last opened because of a new fps
+    uint32_t h265_fps_frames_counted; // frames seen since the last measurement start
 // ------ h265 encoder ------
 #endif
 

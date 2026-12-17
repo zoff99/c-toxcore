@@ -2475,6 +2475,87 @@ void decode_frame_h265(VCSession *vc, Tox *tox, uint8_t skip_video_flag, uint64_
 }
 
 #ifdef HAVE_H265_ENCODER
+#define H265_FPS_MIN 5
+#define H265_FPS_MAX 60
+#define H265_FPS_MIN_FRAMES 20 // measure this many frames before we trust the result
+#define H265_FPS_MIN_CHANGE_PERCENT 25 // open the encoder again only for bigger changes
+#define H265_FPS_MIN_REOPEN_INTERVAL_MS 3000
+
+/* measure how fast the client sends frames. if that is not the fps that x265
+ * was told, open the encoder again with the real fps. (x265 needs the fps to
+ * calculate the bits per frame, so a wrong fps gives a wrong bitrate) */
+static void h265_adapt_fps(ToxAV *av, VCSession *vc)
+{
+    const uint64_t now = current_time_monotonic(av->toxav_mono_time);
+    const uint64_t last_frame_ts = vc->h265_fps_last_frame_ts;
+    vc->h265_fps_last_frame_ts = now;
+
+    if (last_frame_ts == 0)
+    {
+        // HINT: this is the first frame, so there is no time between frames yet
+        return;
+    }
+
+    const uint64_t gap_ms = now - last_frame_ts;
+
+    if ((gap_ms == 0) || (gap_ms > 1000))
+    {
+        // HINT: the client paused or the clock did not move. do not use this gap
+        return;
+    }
+
+    if (vc->h265_fps_frames_counted == 0)
+    {
+        vc->h265_fps_interval_ms = (float)gap_ms;
+    }
+    else
+    {
+        // HINT: smooth the value, so that one slow frame does not change much
+        vc->h265_fps_interval_ms = (vc->h265_fps_interval_ms * 0.9f) + ((float)gap_ms * 0.1f);
+    }
+
+    vc->h265_fps_frames_counted++;
+
+    if (vc->h265_fps_frames_counted < H265_FPS_MIN_FRAMES)
+    {
+        return;
+    }
+
+    int measured_fps = (int)((1000.0f / vc->h265_fps_interval_ms) + 0.5f);
+
+    if (measured_fps < H265_FPS_MIN)
+    {
+        measured_fps = H265_FPS_MIN;
+    }
+
+    if (measured_fps > H265_FPS_MAX)
+    {
+        measured_fps = H265_FPS_MAX;
+    }
+
+    const int fps_diff = (measured_fps > vc->h265_enc_fps) ? (measured_fps - vc->h265_enc_fps) : (vc->h265_enc_fps - measured_fps);
+
+    if ((fps_diff * 100) < (vc->h265_enc_fps * H265_FPS_MIN_CHANGE_PERCENT))
+    {
+        // HINT: close enough to the fps that x265 knows
+        return;
+    }
+
+    if ((now - vc->h265_fps_last_change_ts) < H265_FPS_MIN_REOPEN_INTERVAL_MS)
+    {
+        return;
+    }
+
+    // HINT: opening the encoder again also sends an IDR frame
+    vc_kill_encoder_h265(vc);
+    vc->h265_enc_fps = measured_fps;
+    vc_init_encoder_h265(nullptr, vc, vc->h264_enc_bitrate, (uint16_t)vc->h265_enc_width, (uint16_t)vc->h265_enc_height);
+    vc->h265_fps_last_change_ts = now;
+    vc->h265_fps_frames_counted = 0;
+}
+#endif
+
+#ifdef HAVE_H265_ENCODER
 uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, uint16_t height,
                            const uint8_t *y,
                            const uint8_t *u, const uint8_t *v, ToxAVCall *call,
@@ -2487,6 +2568,8 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
     uint32_t i_nal;
 
     LOGGER_API_DEBUG(av->tox, "encode_frame_h265:start");
+
+    h265_adapt_fps(av, call->video);
 
     if (call->video->h265_encoder == NULL)
     {
