@@ -339,9 +339,17 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc == AUDIO_LOST_FRAME_INDICATOR) {
             LOGGER_API_DEBUG(ac->tox, "OPUS correction for lost frame (3)");
 
-            if (ac->lp_sampling_rate > 0) {
+            // the sampling rate comes from the network, so it can be any value.
+            // without this check opus would write behind the end of temp_audio_buffer
+            if ((ac->lp_sampling_rate > 0) && (ac->lp_sampling_rate <= AUDIO_MAX_SAMPLING_RATE))
+            {
                 int fs = (ac->lp_sampling_rate * ac->lp_frame_duration) / 1000;
                 rc = opus_decode(ac->decoder, NULL, 0, ac->temp_audio_buffer, fs, 1);
+            }
+            else
+            {
+                // report an error, then no audio is given to the client
+                rc = OPUS_BAD_ARG;
             }
 
             free(msg);
