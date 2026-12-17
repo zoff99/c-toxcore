@@ -2462,6 +2462,18 @@ uint32_t encode_frame_h265(ToxAV *av, uint32_t friend_number, uint16_t width, ui
     call->video->h265_in_pic->pts = (int64_t)(*video_frame_record_timestamp);
     LOGGER_API_DEBUG(av->tox, "X265:in_ts:%lu", (*video_frame_record_timestamp));
 
+    // HINT: the caller sets VPX_EFLAG_FORCE_KF when the friend asked for a
+    //       keyframe (or when the last keyframe is too old). x265 needs the
+    //       slice type to be set again for every single frame.
+    if ((vpx_encode_flags & VPX_EFLAG_FORCE_KF) > 0)
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_IDR;
+        call->video->last_sent_keyframe_ts = current_time_monotonic(av->toxav_mono_time);
+    }
+    else
+    {
+        call->video->h265_in_pic->sliceType = X265_TYPE_AUTO;
+    }
 
     memcpy(call->video->h265_in_pic->planes[0], y, (width * height));
     memcpy(call->video->h265_in_pic->planes[1], u, (width / 2) * (height / 2));
