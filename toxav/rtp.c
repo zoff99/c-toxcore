@@ -939,6 +939,8 @@ NEW_MULTIPARTED:
             LOGGER_API_WARNING(tox, "Packet too long for buffer: offset %u + len %u > total %u",
                             (unsigned)header.offset_lower, (unsigned)(length - RTP_HEADER_SIZE),
                             (unsigned)header.data_length_lower);
+            // always unlock before leaving, otherwise ending the call blocks forever
+            pthread_mutex_unlock(endcall_mutex);
             return;
         }
 
