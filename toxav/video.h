@@ -69,6 +69,14 @@ VPX_DL_BEST_QUALITY   (0)       deadline parameter analogous to VPx BEST QUALITY
  */
 #define VIDEO_LATE_PLAY_ALL_MS 300
 
+/*
+ * H264 receiver: detect a growing network queue from the frame timestamps.
+ * "queue delay" = how much later a frame arrives than the fastest frame of the last seconds.
+ */
+#define VIDEO_QUEUE_DELAY_SOFT_MS 80 // the queue starts to grow
+#define VIDEO_QUEUE_DELAY_HARD_MS 200 // the queue is long
+#define VIDEO_QUEUE_DELAY_BASE_WINDOW_MS 10000 // the fastest frame is searched in the last 10 to 20 seconds
+
 #define GUESS_REMOTE_ENCODER_DELAY_MS 100 // guess how long the remote end took to encode 1 video frame in ms
 
 typedef enum PACKET_TOXAV_COMM_CHANNEL_FUNCTION {
@@ -309,6 +317,15 @@ typedef struct VCSession_s {
     void *vcb_h264_user_data;
     toxav_video_receive_frame_h264_pts_cb *vcb_h264_pts;
     void *vcb_h264_pts_user_data;
+
+    /* queue delay detection (H264 receiver) */
+    int32_t queue_delay_base_current; /* fastest frame in the current time window */
+    int32_t queue_delay_base_previous; /* fastest frame in the previous time window */
+    uint64_t queue_delay_window_start_ts; /* when the current time window started */
+    int32_t queue_delay_last[3]; /* queue delay in ms of the last 3 complete frames */
+    uint8_t queue_delay_last_index;
+    int32_t queue_delay_level; /* 0 = no queue, 1 = queue starts to grow, 2 = queue is long */
+    uint64_t queue_delay_level_ts; /* when queue_delay_level was last calculated */
 
     pthread_mutex_t queue_mutex[1];
 } VCSession;

@@ -46,6 +46,77 @@ int video_send_custom_lossless_packet(Tox *tox, int32_t friendnumber, const uint
     return -1;
 }
 
+/*
+ * Calculate how long the network queue is, from 1 complete incoming H264 frame.
+ * The result is saved in vc->queue_delay_level
+ *
+ * now_ms: our clock, when the frame arrived
+ * frame_record_timestamp: clock of the sender, when the frame was recorded
+ */
+static void video_queue_delay_update(VCSession *vc, uint64_t now_ms, uint32_t frame_record_timestamp)
+{
+    // the 2 clocks are from different computers, so only changes of this value have a meaning
+    const int32_t delay = (int32_t)((uint32_t)now_ms - frame_record_timestamp);
+
+    if (vc->queue_delay_window_start_ts == 0)
+    {
+        // first frame of this call
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_base_previous = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    if ((now_ms - vc->queue_delay_window_start_ts) > VIDEO_QUEUE_DELAY_BASE_WINDOW_MS)
+    {
+        // start a new time window, and keep the old one
+        vc->queue_delay_base_previous = vc->queue_delay_base_current;
+        vc->queue_delay_base_current = INT32_MAX;
+        vc->queue_delay_window_start_ts = now_ms;
+    }
+
+    if (delay < vc->queue_delay_base_current)
+    {
+        vc->queue_delay_base_current = delay;
+    }
+
+    // the fastest frame of both time windows means "no queue"
+    int32_t base = vc->queue_delay_base_current;
+
+    if (vc->queue_delay_base_previous < base)
+    {
+        base = vc->queue_delay_base_previous;
+    }
+
+    vc->queue_delay_last[vc->queue_delay_last_index] = delay - base;
+    vc->queue_delay_last_index = (vc->queue_delay_last_index + 1) % 3;
+
+    // use the smallest value of the last 3 frames, so that 1 slow frame alone does nothing
+    int32_t queue_delay = vc->queue_delay_last[0];
+
+    for (int i = 1; i < 3; i++)
+    {
+        if (vc->queue_delay_last[i] < queue_delay)
+        {
+            queue_delay = vc->queue_delay_last[i];
+        }
+    }
+
+    if (queue_delay > VIDEO_QUEUE_DELAY_HARD_MS)
+    {
+        vc->queue_delay_level = 2;
+    }
+    else if (queue_delay > VIDEO_QUEUE_DELAY_SOFT_MS)
+    {
+        vc->queue_delay_level = 1;
+    }
+    else
+    {
+        vc->queue_delay_level = 0;
+    }
+
+    vc->queue_delay_level_ts = now_ms;
+}
+
 VCSession *vc_new(Mono_Time *mono_time, const Logger *log, ToxAV *av, uint32_t friend_number,
                   toxav_video_receive_frame_cb *cb, void *cb_data)
 {
@@ -958,6 +1029,14 @@ int vc_queue_message(Mono_Time *mono_time, void *vcp, struct RTPMessage *msg)
     if ((header->flags & RTP_LARGE_FRAME) && header->pt == RTP_TYPE_VIDEO % 128) {
 
         vc->last_incoming_frame_ts = header_v3->frame_record_timestamp;
+
+        // HINT: only complete H264 frames with a real record timestamp can be used to measure the queue
+        if ((header->received_length_full == header->data_length_full)
+                && ((header->flags & RTP_ENCODER_HAS_RECORD_TIMESTAMP) != 0)
+                && ((header->flags & (RTP_ENCODER_IS_H264 | RTP_ENCODER_IS_H265)) != 0))
+        {
+            video_queue_delay_update(vc, current_time_monotonic(mono_time), (uint32_t)header->frame_record_timestamp);
+        }
 
         // give COMM data to client -------
         if ((vc->network_round_trip_time_last_cb_ts + 2000) < current_time_monotonic(mono_time)) {
