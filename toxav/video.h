@@ -63,6 +63,12 @@ VPX_DL_BEST_QUALITY   (0)       deadline parameter analogous to VPx BEST QUALITY
 #define AV_BUFFERING_DELTA_MS 5
 #endif
 
+/*
+ * Video that is late by up to this many ms is still played.
+ * A skipped frame makes the H264 decoder show nothing until the next keyframe.
+ */
+#define VIDEO_LATE_PLAY_ALL_MS 300
+
 #define GUESS_REMOTE_ENCODER_DELAY_MS 100 // guess how long the remote end took to encode 1 video frame in ms
 
 typedef enum PACKET_TOXAV_COMM_CHANNEL_FUNCTION {
