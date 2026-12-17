@@ -1984,7 +1984,13 @@ static void vc_init_encoder_h265(Logger *log, VCSession *vc, uint32_t bit_rate,
 
     param->sourceWidth = vc->h265_enc_width;
     param->sourceHeight = vc->h265_enc_height;
-    param->fpsNum = 20;
+    if (vc->h265_enc_fps < 1)
+    {
+        vc->h265_enc_fps = 20;
+    }
+
+    // HINT: x265 uses this to calculate how many bits one frame may use
+    param->fpsNum = vc->h265_enc_fps;
     param->fpsDenom = 1;
     param->internalCsp = X265_CSP_I420;
     param->bframes = 0;

@@ -190,6 +190,7 @@ typedef struct VCSession_s {
     x265_picture *h265_out_pic;
     int h265_enc_width;
     int h265_enc_height;
+    int h265_enc_fps; // frames per second that x265 was told (0 = not set yet, 20 is used)
 // ------ h265 encoder ------
 #endif
 
