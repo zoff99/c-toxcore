@@ -46,9 +46,10 @@
  */
 
 typedef struct BWCCycle {
-    uint32_t last_recv_timestamp; /* Last recv update time stamp */
-    uint32_t last_sent_timestamp; /* Last sent update time stamp */
-    uint32_t last_refresh_timestamp; /* Last refresh time stamp */
+    /* these must be 64 bit, in 32 bit they wrap after 49.7 days uptime */
+    uint64_t last_recv_timestamp; /* Last recv update time stamp */
+    uint64_t last_sent_timestamp; /* Last sent update time stamp */
+    uint64_t last_refresh_timestamp; /* Last refresh time stamp */
 
     uint32_t lost;
     uint32_t recv;
