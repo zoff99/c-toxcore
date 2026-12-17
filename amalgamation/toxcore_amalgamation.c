@@ -18922,7 +18922,7 @@ typedef struct VCSession_s {
     int32_t  last_seen_fragment_seqnum;
     uint16_t count_old_video_frames_seen;
     uint32_t last_requested_keyframe_ts;
-    uint32_t last_sent_keyframe_ts;
+    uint64_t last_sent_keyframe_ts; /* must be 64 bit, in 32 bit it wraps after 49.7 days uptime */
     uint32_t decoder_soft_deadline[VIDEO_DECODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
     uint8_t  decoder_soft_deadline_index;
     uint32_t encoder_soft_deadline[VIDEO_ENCODER_SOFT_DEADLINE_AUTOTUNE_ENTRIES];
@@ -75416,6 +75416,28 @@ static inline bool jbuf_is_empty(struct TSBuffer *q)
     return res;
 }
 
+/*
+ * Give one decoded audio frame (it is in ac->temp_audio_buffer) to the client.
+ *
+ * sample_count: number of samples per channel, must be 0 or more
+ * pts: record timestamp of this frame, or 0 if it is not known
+ */
+static void deliver_audio_frame(ACSession *ac, int sample_count, uint64_t pts)
+{
+    if (ac->acb_pts)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                    ac->lp_sampling_rate, ac->acb_pts_user_data, pts);
+    }
+    else if (ac->acb)
+    {
+        ac->lp_frame_duration = (sample_count * 1000) / ac->lp_sampling_rate;
+        ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, sample_count, ac->lp_channel_count,
+                ac->lp_sampling_rate, ac->acb_user_data);
+    }
+}
+
 uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timestamp, uint64_t *v_r_timestamp,
                    uint64_t *v_l_timestamp,
                    int64_t *timestamp_difference_adjustment_for_audio,
@@ -75463,14 +75485,37 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc == AUDIO_LOST_FRAME_INDICATOR) {
             LOGGER_API_DEBUG(ac->tox, "OPUS correction for lost frame (3)");
 
-            if (ac->lp_sampling_rate > 0) {
+            // the sampling rate comes from the network, so it can be any value.
+            // without this check opus would write behind the end of temp_audio_buffer
+            if ((ac->lp_sampling_rate > 0) && (ac->lp_sampling_rate <= AUDIO_MAX_SAMPLING_RATE))
+            {
                 int fs = (ac->lp_sampling_rate * ac->lp_frame_duration) / 1000;
                 rc = opus_decode(ac->decoder, NULL, 0, ac->temp_audio_buffer, fs, 1);
             }
+            else
+            {
+                // report an error, then no audio is given to the client
+                rc = OPUS_BAD_ARG;
+            }
 
-            free(msg);
-            msg = NULL;
-        } else {
+            if (rc < 0)
+            {
+                LOGGER_API_WARNING(ac->tox, "Audio concealment error: %s", opus_strerror(rc));
+            }
+            else
+            {
+                // the record timestamp of a lost frame is not known, so use 0
+                deliver_audio_frame(ac, rc, 0);
+            }
+        }
+
+        // "msg" is the good packet that came after the gap. it must be played also.
+        if (msg == NULL)
+        {
+            return ret_value;
+        }
+        else
+        {
 
             int use_fec = 0;
             /* TODO: check if we have the full data of this frame */
@@ -75552,17 +75597,7 @@ uint8_t ac_iterate(ACSession *ac, uint64_t *a_r_timestamp, uint64_t *a_l_timesta
         if (rc < 0) {
             LOGGER_API_WARNING(ac->tox, "Decoding error: %s", opus_strerror(rc));
         } else {
-            if (ac->acb_pts) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb_pts(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_pts_user_data, header_pts_saved);
-                return ret_value;
-            } else if (ac->acb) {
-                ac->lp_frame_duration = (rc * 1000) / ac->lp_sampling_rate;
-                ac->acb(ac->av, ac->friend_number, ac->temp_audio_buffer, rc, ac->lp_channel_count,
-                        ac->lp_sampling_rate, ac->acb_user_data);
-                return ret_value;
-            }
+            deliver_audio_frame(ac, rc, header_pts_saved);
         }
 
         return ret_value;
@@ -75879,9 +75914,10 @@ static bool reconfigure_audio_decoder(ACSession *ac, int32_t sampling_rate, int8
  */
 
 typedef struct BWCCycle {
-    uint32_t last_recv_timestamp; /* Last recv update time stamp */
-    uint32_t last_sent_timestamp; /* Last sent update time stamp */
-    uint32_t last_refresh_timestamp; /* Last refresh time stamp */
+    /* these must be 64 bit, in 32 bit they wrap after 49.7 days uptime */
+    uint64_t last_recv_timestamp; /* Last recv update time stamp */
+    uint64_t last_sent_timestamp; /* Last sent update time stamp */
+    uint64_t last_refresh_timestamp; /* Last refresh time stamp */
 
     uint32_t lost;
     uint32_t recv;
@@ -79158,6 +79194,8 @@ NEW_MULTIPARTED:
             LOGGER_API_WARNING(tox, "Packet too long for buffer: offset %u + len %u > total %u",
                             (unsigned)header.offset_lower, (unsigned)(length - RTP_HEADER_SIZE),
                             (unsigned)header.data_length_lower);
+            // always unlock before leaving, otherwise ending the call blocks forever
+            pthread_mutex_unlock(endcall_mutex);
             return;
         }
 
