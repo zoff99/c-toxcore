@@ -32,7 +32,12 @@ function(_make_version_script target)
       COMMAND ${SHELL} -c "egrep '^\\w' ${header} | grep '${ns}_[a-z0-9_]*(' | grep -v '^typedef' | grep -o '${ns}_[a-z0-9_]*(' | egrep -o '\\w+' | sort -u"
       OUTPUT_VARIABLE sublib_SYMS
       OUTPUT_STRIP_TRAILING_WHITESPACE)
-    string(REPLACE "\n" ";" sublib_SYMS ${sublib_SYMS})
+
+    if(NOT sublib_SYMS)
+      message(FATAL_ERROR "make_version_script: no '${ns}_*' symbols found in ${header}")
+    endif()
+
+    string(REPLACE "\n" ";" sublib_SYMS "${sublib_SYMS}")
 
     foreach(sym ${sublib_SYMS})
       file(APPEND ${${target}_VERSION_SCRIPT}

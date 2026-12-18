@@ -3,7 +3,8 @@ lib_LTLIBRARIES += libtoxcore.la
 libtoxcore_la_include_HEADERS = \
                         ../toxcore/tox.h \
                         ../toxutil/toxutil.h \
-                        ../ngc_ppeerlist/mid_roster.h
+                        ../ngc_ppeerlist/mid_roster.h \
+                        ../ngcft/ngcft.h
 
 libtoxcore_la_includedir = $(includedir)/tox
 
@@ -121,7 +122,8 @@ libtoxcore_la_SOURCES = ../third_party/cmp/cmp.c \
                         ../toxcore/list.c \
                         ../toxcore/list.h \
                         ../toxutil/toxutil.c \
-                        ../ngc_ppeerlist/mid_roster.c
+                        ../ngc_ppeerlist/mid_roster.c \
+                        ../ngcft/ngcft.c
 
 libtoxcore_la_CFLAGS =  -I$(top_srcdir) \
                         -I$(top_srcdir)/toxcore \

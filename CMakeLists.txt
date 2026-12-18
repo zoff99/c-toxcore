@@ -34,6 +34,7 @@ set_source_files_properties(
   toxcore/util.c
   toxutil/toxutil.c
   ngc_ppeerlist/mid_roster.c
+  ngcft/ngcft.c
   PROPERTIES SKIP_UNITY_BUILD_INCLUSION TRUE)
 
 ################################################################################
@@ -337,13 +338,16 @@ set(toxcore_SOURCES
   toxutil/toxutil.c
   toxutil/toxutil.h
   ngc_ppeerlist/mid_roster.c
-  ngc_ppeerlist/mid_roster.h)
+  ngc_ppeerlist/mid_roster.h
+  ngcft/ngcft.c
+  ngcft/ngcft.h)
 set(toxcore_LINK_MODULES ${toxcore_LINK_MODULES} ${LIBSODIUM_LIBRARIES})
 set(toxcore_PKGCONFIG_REQUIRES ${toxcore_PKGCONFIG_REQUIRES} libsodium)
 set(toxcore_API_HEADERS
   ${toxcore_SOURCE_DIR}/toxcore/tox.h^tox
   ${toxcore_SOURCE_DIR}/toxutil/toxutil.h^tox
-  ${toxcore_SOURCE_DIR}/ngc_ppeerlist/mid_roster.h^tox
+  ${toxcore_SOURCE_DIR}/ngc_ppeerlist/mid_roster.h^mid
+  ${toxcore_SOURCE_DIR}/ngcft/ngcft.h^ngcft
   ${toxcore_SOURCE_DIR}/toxcore/tox_events.h^tox
   ${toxcore_SOURCE_DIR}/toxcore/tox_dispatch.h^tox)
 
