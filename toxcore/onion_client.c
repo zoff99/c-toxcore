@@ -2494,6 +2494,18 @@ static void seed_all_friend_lookups(Onion_Client *onion_c)
 #define ONION_CONNECTION_SECONDS 3
 #define ONION_CONNECTED_TIMEOUT 10
 
+/** @brief Check whether the onion paths get answers.
+ *
+ * Friend searches need this, but not an announcement of our own, so they can
+ * start before we are online.
+ */
+non_null()
+static bool onion_paths_work(const Onion_Client *onion_c)
+{
+    return onion_c->path_nodes_index != 0
+           && !mono_time_is_timeout(onion_c->mono_time, onion_c->last_packet_recv, ONION_OFFLINE_TIMEOUT);
+}
+
 Onion_Connection_Status onion_connection_status(const Onion_Client *onion_c, bool lan_only_is_online)
 {
     if (onion_c->onion_connected >= ONION_CONNECTION_SECONDS) {
@@ -2586,11 +2598,14 @@ void do_onion_client(Onion_Client *onion_c)
          * path that lets TCP-only public starts approach the 5 s average /
          * 20 s soft target instead of waiting for the normal populate timer.
          */
+        const bool paths_work = onion_paths_work(onion_c);
+
         for (unsigned i = 0; i < onion_c->num_friends; ++i) {
             const Onion_Friend *o_friend = &onion_c->friends_list[i];
 
-            if (o_friend->is_valid && !o_friend->is_online
-                    && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now))) {
+            if (paths_work
+                    || (o_friend->is_valid && !o_friend->is_online
+                        && (o_friend->lookup_seed_pending || onion_friend_startup_active(o_friend, now)))) {
                 do_friend(onion_c, i);
             }
         }
