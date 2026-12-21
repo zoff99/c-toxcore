@@ -8122,10 +8122,16 @@ bool gc_disconnect_from_group(const GC_Session *c, GC_Chat *chat)
     return true;
 }
 
-int gc_rejoin_group(GC_Session *c, GC_Chat *chat)
+int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_t passwd_len)
 {
     if (c == nullptr || chat == nullptr) {
         return -1;
+    }
+
+    if (passwd != nullptr && passwd_len > 0) {
+        if (!set_gc_password_local(chat, passwd, passwd_len)) {
+            LOGGER_WARNING(chat->log, "Failed to set new password during reconnect.");
+        }
     }
 
     chat->time_connected = 0;
