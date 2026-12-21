@@ -673,11 +673,15 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
  *
  * Return group_number on success.
  * Return -1 if the group object fails to initialize.
- * Return -2 if chat_id is NULL or a group with chat_id already exists in the chats array.
+ * Return -2 if chat_id is NULL or a friend with chat_id as public key exists.
  * Return -3 if nick is too long.
  * Return -4 if nick is empty or nick length is zero.
  * Return -5 if there is an error setting the group password.
- * Return -6 if the Messenger friend connection fails to initialize.
+ * Return -6 if the Messenger friend connection fails to initialize, or if
+ *   reconnecting to an already joined group fails.
+ *
+ * If a group with `chat_id` already exists, this reconnects to it instead,
+ * see `gc_rejoin_group()`.
  */
 non_null(1, 2, 3) nullable(5)
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
