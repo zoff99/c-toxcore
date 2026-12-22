@@ -77636,7 +77636,8 @@ static int msg_parse_in(Tox *tox, MSIMessage *dest, const uint8_t *data, uint16_
                     return -1;
                 }
 
-                dest->capabilities.value = it[2];
+                /* Ignore bits that aren't capabilities. They would turn into other call states. */
+                dest->capabilities.value = it[2] & (MSI_CAP_S_AUDIO | MSI_CAP_S_VIDEO | MSI_CAP_R_AUDIO | MSI_CAP_R_VIDEO);
                 dest->capabilities.exists = true;
                 it += 3;
                 break;
