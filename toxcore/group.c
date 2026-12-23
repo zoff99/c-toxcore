@@ -682,11 +682,9 @@ static bool delete_frozen(Group_c *g, uint32_t frozen_index)
 
         Group_Peer *const frozen_temp = (Group_Peer *)realloc(g->frozen, sizeof(Group_Peer) * g->numfrozen);
 
-        if (frozen_temp == nullptr) {
-            return false;
+        if (frozen_temp != nullptr) {
+            g->frozen = frozen_temp;
         }
-
-        g->frozen = frozen_temp;
     }
 
     return true;
@@ -938,11 +936,9 @@ static bool delpeer(Group_Chats *g_c, uint32_t groupnumber, int peer_index, void
 
         Group_Peer *temp = (Group_Peer *)realloc(g->group, sizeof(Group_Peer) * g->numpeers);
 
-        if (temp == nullptr) {
-            return false;
+        if (temp != nullptr) {
+            g->group = temp;
         }
-
-        g->group = temp;
     }
 
     if (g_c->peer_list_changed_callback != nullptr) {
