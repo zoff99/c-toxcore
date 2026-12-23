@@ -20494,11 +20494,10 @@ int dht_delfriend(DHT *dht, const uint8_t *public_key, uint32_t lock_token)
 
     DHT_Friend *const temp = (DHT_Friend *)realloc(dht->friends_list, sizeof(DHT_Friend) * dht->num_friends);
 
-    if (temp == nullptr) {
-        return -1;
+    if (temp != nullptr) {
+        dht->friends_list = temp;
     }
 
-    dht->friends_list = temp;
     return 0;
 }
 
@@ -24679,11 +24678,9 @@ static bool delete_frozen(Group_c *g, uint32_t frozen_index)
 
         Group_Peer *const frozen_temp = (Group_Peer *)realloc(g->frozen, sizeof(Group_Peer) * g->numfrozen);
 
-        if (frozen_temp == nullptr) {
-            return false;
+        if (frozen_temp != nullptr) {
+            g->frozen = frozen_temp;
         }
-
-        g->frozen = frozen_temp;
     }
 
     return true;
@@ -24935,11 +24932,9 @@ static bool delpeer(Group_Chats *g_c, uint32_t groupnumber, int peer_index, void
 
         Group_Peer *temp = (Group_Peer *)realloc(g->group, sizeof(Group_Peer) * g->numpeers);
 
-        if (temp == nullptr) {
-            return false;
+        if (temp != nullptr) {
+            g->group = temp;
         }
-
-        g->group = temp;
     }
 
     if (g_c->peer_list_changed_callback != nullptr) {
@@ -34878,11 +34873,9 @@ static bool peer_delete(const GC_Session *c, GC_Chat *chat, uint32_t peer_number
 
     GC_Peer *tmp_group = (GC_Peer *)realloc(chat->group, chat->numpeers * sizeof(GC_Peer));
 
-    if (tmp_group == nullptr) {
-        return false;
+    if (tmp_group != nullptr) {
+        chat->group = tmp_group;
     }
-
-    chat->group = tmp_group;
 
     set_gc_peerlist_checksum(chat);
 
@@ -37956,11 +37949,9 @@ bool mod_list_remove_index(Moderation *moderation, uint16_t index)
 
     uint8_t **tmp_list = (uint8_t **)realloc(moderation->mod_list, moderation->num_mods * sizeof(uint8_t *));
 
-    if (tmp_list == nullptr) {
-        return false;
+    if (tmp_list != nullptr) {
+        moderation->mod_list = tmp_list;
     }
-
-    moderation->mod_list = tmp_list;
 
     return true;
 }
