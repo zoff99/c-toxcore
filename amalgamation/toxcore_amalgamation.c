@@ -30467,6 +30467,7 @@ uint32_t copy_chatlist(const Group_Chats *g_c, uint32_t *out_list, uint32_t list
 #include <sodium.h>
 #endif
 
+#include <stdio.h>
 #include <string.h>
 
 
