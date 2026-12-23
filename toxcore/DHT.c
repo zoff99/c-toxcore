@@ -1830,11 +1830,10 @@ int dht_delfriend(DHT *dht, const uint8_t *public_key, uint32_t lock_token)
 
     DHT_Friend *const temp = (DHT_Friend *)realloc(dht->friends_list, sizeof(DHT_Friend) * dht->num_friends);
 
-    if (temp == nullptr) {
-        return -1;
+    if (temp != nullptr) {
+        dht->friends_list = temp;
     }
 
-    dht->friends_list = temp;
     return 0;
 }
 
