@@ -8519,6 +8519,13 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
     const uint8_t *chat_id = data;
     const uint8_t *invite_chat_pk = data + CHAT_ID_SIZE;
 
+    // Another invite to a group we're in doesn't make a second copy of it.
+    const GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+
+    if (existing_group != nullptr) {
+        return existing_group->group_number;
+    }
+
     const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
 
     if (group_number == -1) {

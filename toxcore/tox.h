@@ -5301,6 +5301,7 @@ typedef enum Tox_Err_Group_Invite_Accept {
 /**
  * Accept an invite to a group chat that the client previously received from a friend. The invite
  * is only valid while the inviter is present in the group.
+ * If we're already in the group, this returns its group number.
  *
  * @param invite_data The invite data received from the `group_invite` event.
  * @param length The length of the invite data.
