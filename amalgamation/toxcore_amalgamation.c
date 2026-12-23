@@ -11480,6 +11480,7 @@ typedef enum Tox_Err_Group_Invite_Accept {
 /**
  * Accept an invite to a group chat that the client previously received from a friend. The invite
  * is only valid while the inviter is present in the group.
+ * If we're already in the group, this returns its group number.
  *
  * @param invite_data The invite data received from the `group_invite` event.
  * @param length The length of the invite data.
@@ -38963,6 +38964,13 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
     const uint8_t *chat_id = data;
     const uint8_t *invite_chat_pk = data + CHAT_ID_SIZE;
 
+    // Another invite to a group we're in doesn't make a second copy of it.
+    const GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+
+    if (existing_group != nullptr) {
+        return existing_group->group_number;
+    }
+
     const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
 
     if (group_number == -1) {
@@ -38990,12 +38998,14 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
     const int peer_id = peer_add(chat, nullptr, invite_chat_pk);
 
     if (peer_id < 0) {
+        group_delete(c, chat);
         return -2;
     }
 
     chat->join_type = HJ_PRIVATE;
 
     if (send_gc_invite_accepted_packet(c->messenger, chat, friend_number) != 0) {
+        group_delete(c, chat);
         return -7;
     }
 
