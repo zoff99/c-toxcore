@@ -7002,11 +7002,9 @@ static bool peer_delete(const GC_Session *c, GC_Chat *chat, uint32_t peer_number
 
     GC_Peer *tmp_group = (GC_Peer *)realloc(chat->group, chat->numpeers * sizeof(GC_Peer));
 
-    if (tmp_group == nullptr) {
-        return false;
+    if (tmp_group != nullptr) {
+        chat->group = tmp_group;
     }
-
-    chat->group = tmp_group;
 
     set_gc_peerlist_checksum(chat);
 
