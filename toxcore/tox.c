@@ -2743,6 +2743,11 @@ uint32_t tox_conference_join(Tox *tox, uint32_t friend_number, const uint8_t *co
 {
     assert(tox != nullptr);
 
+    if (cookie == nullptr) {
+        SET_ERROR_PARAMETER(error, TOX_ERR_CONFERENCE_JOIN_NULL);
+        return UINT32_MAX;
+    }
+
     // No cookie is this long: join_groupchat, which checks the rest, takes 16 bits.
     if (length > UINT16_MAX) {
         SET_ERROR_PARAMETER(error, TOX_ERR_CONFERENCE_JOIN_INVALID_LENGTH);
