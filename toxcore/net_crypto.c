@@ -1499,6 +1499,13 @@ static int create_send_handshake(Net_Crypto *c, int crypt_connection_id, const u
         return -1;
     }
 
+    // Peers never send us our own cookies.
+    uint8_t cookie_plain[COOKIE_DATA_LENGTH];
+
+    if (open_cookie(c->mono_time, cookie_plain, cookie, c->secret_symmetric_key) == 0) {
+        return -1;
+    }
+
     uint8_t handshake_packet[HANDSHAKE_PACKET_LENGTH];
 
     if (create_crypto_handshake(c, handshake_packet, cookie, conn->sent_nonce, conn->sessionpublic_key,
