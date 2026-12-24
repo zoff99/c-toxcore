@@ -3287,13 +3287,15 @@ static int handle_gc_sanctions_list(const GC_Session *c, GC_Chat *chat, const ui
         return handle_gc_sanctions_list_error(chat);
     }
 
-    if (creds.version < chat->moderation.sanctions_creds.version) {
+    const bool ours_counts = sanctions_list_signed_by_mods(&chat->moderation);
+
+    if (ours_counts && creds.version < chat->moderation.sanctions_creds.version) {
         free(sanctions);
         return 0;
     }
 
     // this may occur if two mods change the sanctions list at the exact same time
-    if (creds.version == chat->moderation.sanctions_creds.version
+    if (ours_counts && creds.version == chat->moderation.sanctions_creds.version
             && creds.checksum <= chat->moderation.sanctions_creds.checksum) {
         free(sanctions);
         return 0;
