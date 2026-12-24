@@ -101,6 +101,7 @@ typedef struct GC_Connection {
     uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
 
     int         tcp_connection_num;
+    int32_t     friend_number; /* the friend that invited this peer or that we invited, or -1 */
     uint64_t    last_sent_tcp_relays_time;  /* the last time we attempted to send this peer our tcp relays */
     uint16_t    tcp_relay_share_index;
     uint64_t    last_received_direct_time;   /* the last time we received a direct UDP packet from this connection */

@@ -7161,6 +7161,7 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
     gconn->last_received_packet_time = tm;
     gconn->last_key_rotation = tm;
     gconn->tcp_connection_num = tcp_connection_num;
+    gconn->friend_number = -1;
     gconn->last_sent_ip_time = tm;
     gconn->last_sent_ping_time = tm - (GC_PING_TIMEOUT / 2) + (peer_number % (GC_PING_TIMEOUT / 2));
     gconn->self_is_closer = id_closest(get_chat_id(chat->chat_public_key),
@@ -7268,13 +7269,27 @@ static void do_peer_connections(const GC_Session *c, GC_Chat *chat, void *userda
  */
 #define LOAD_PEERS_TIMEOUT (GC_UNCONFIRMED_PEER_TIMEOUT + 10)
 non_null()
-static void do_handshakes(GC_Chat *chat)
+static bool copy_friend_ip_port_to_gconn(const Messenger *m, int friend_number, GC_Connection *gconn);
+
+non_null()
+static void do_handshakes(const GC_Session *c, GC_Chat *chat)
 {
     for (uint32_t i = 1; i < chat->numpeers; ++i) {
         GC_Connection *gconn = get_gc_connection(chat, i);
         assert(gconn != nullptr);
 
-        if (gconn->handshaked || gconn->pending_delete) {
+        if (gconn->pending_delete) {
+            continue;
+        }
+
+        /* If we don't have an IP/port for this peer yet, try to get it from the messenger friend connection.
+         * This might happen if the friend's DHT IP/port was not yet known when we handled the invite.
+         */
+        if (!gconn->handshaked && !gcc_ip_port_is_set(gconn) && gconn->friend_number != -1) {
+            copy_friend_ip_port_to_gconn(c->messenger, gconn->friend_number, gconn);
+        }
+
+        if (gconn->handshaked) {
             continue;
         }
 
@@ -7619,7 +7634,7 @@ void do_gc(GC_Session *c, void *userdata)
         if (state != CS_DISCONNECTED) {
             do_peer_connections(c, chat, userdata);
             do_gc_tcp(c, chat, userdata);
-            do_handshakes(chat);
+            do_handshakes(c, chat);
             do_self_connection(c, chat);
         }
 
@@ -8418,6 +8433,8 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
         has_ip_port = copy_friend_ip_port_to_gconn(c->messenger, friend_number, gconn);
     }
 
+    gconn->friend_number = friend_number;
+
     uint32_t tcp_relays_added = 0;
 
     if (num_nodes > 0) {
@@ -8488,6 +8505,8 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
     if (!has_ip_port) {
         has_ip_port = copy_friend_ip_port_to_gconn(m, friend_number, gconn);
     }
+
+    gconn->friend_number = friend_number;
 
     if (num_tcp_relays == 0 && !has_ip_port) {
         return true;
