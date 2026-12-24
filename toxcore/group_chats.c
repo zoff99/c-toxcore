@@ -6589,6 +6589,11 @@ static bool handle_gc_lossy_packet(const GC_Session *c, GC_Chat *chat, const uin
         return false;
     }
 
+    if (chat->connection_state == CS_LEAVING && packet_type != GP_MESSAGE_ACK) {
+        free(data);
+        return false;
+    }
+
     int ret = -1;
     const uint16_t payload_len = (uint16_t)len;
 
@@ -6652,6 +6657,17 @@ static bool group_can_handle_packets(const GC_Chat *chat)
     return state == CS_CONNECTING || state == CS_CONNECTED;
 }
 
+/** @brief Return true if the group takes network packets of `packet_type`.
+ *
+ * A group we left only takes the acks for our exit message, which come in lossy packets.
+ */
+non_null()
+static bool group_takes_packet(const GC_Chat *chat, uint8_t packet_type)
+{
+    return group_can_handle_packets(chat)
+           || (chat->connection_state == CS_LEAVING && packet_type == NET_PACKET_GC_LOSSY);
+}
+
 /** @brief Sends a group packet to appropriate handler function.
  *
  * Returns non-negative value on success.
@@ -6696,7 +6712,7 @@ static int handle_gc_tcp_packet(void *object, int id, const uint8_t *packet, uin
         return -1;
     }
 
-    if (!group_can_handle_packets(chat)) {
+    if (!group_takes_packet(chat, packet_type)) {
         return -1;
     }
 
@@ -6832,7 +6848,7 @@ static int handle_gc_udp_packet(void *object, const IP_Port *ipp, const uint8_t 
         return -1;
     }
 
-    if (!group_can_handle_packets(chat)) {
+    if (!group_takes_packet(chat, packet_type)) {
         return -1;
     }
 
