@@ -388,6 +388,11 @@ static int handle_cookie_request(const Net_Crypto *c, uint8_t *request_plain, ui
         return -1;
     }
 
+    // Drop our own cookie request, sent back to us.
+    if (pk_equal(request_plain, c->self_public_key)) {
+        return -1;
+    }
+
     return 0;
 }
 
