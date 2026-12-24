@@ -7611,6 +7611,37 @@ static void do_timed_out_reconn(GC_Chat *chat)
     chat->last_timed_out_reconn_try = curr_time;
 }
 
+/** @brief Resends our exit message until every peer has acked it, then deletes the group.
+ *
+ * After `GC_PING_TIMEOUT` seconds, peers that haven't acked are taken to be gone.
+ */
+non_null(1, 2) nullable(3)
+static void do_leaving(GC_Session *c, GC_Chat *chat, void *userdata)
+{
+    if (chat->tcp_conn != nullptr) {
+        do_tcp_connections(chat->log, chat->tcp_conn, userdata);
+    }
+
+    bool acked = true;
+
+    for (uint32_t i = 1; i < chat->numpeers; ++i) {
+        GC_Connection *gconn = get_gc_connection(chat, i);
+        assert(gconn != nullptr);
+
+        // We only sent the exit message to confirmed peers.
+        if (!gconn->confirmed || gconn->pending_delete) {
+            continue;
+        }
+
+        gcc_resend_packets(chat, gconn);
+        acked = acked && gcc_all_acked(gconn);
+    }
+
+    if (acked || mono_time_is_timeout(chat->mono_time, chat->exit_time, GC_PING_TIMEOUT)) {
+        group_delete(c, chat);
+    }
+}
+
 void do_gc(GC_Session *c, void *userdata)
 {
     if (c == nullptr) {
@@ -7646,6 +7677,11 @@ void do_gc(GC_Session *c, void *userdata)
         const GC_Conn_State state = chat->connection_state;
 
         if (state == CS_NONE) {
+            continue;
+        }
+
+        if (state == CS_LEAVING) {
+            do_leaving(c, chat, userdata);
             continue;
         }
 
@@ -8099,6 +8135,21 @@ int gc_group_add(GC_Session *c, Group_Privacy_State privacy_state, const uint8_t
     return group_number;
 }
 
+/** @brief Delete the group with `chat_id` that we left, so we can join it again. */
+non_null()
+static void delete_left_group(GC_Session *c, const uint8_t *chat_id)
+{
+    for (uint32_t i = 0; i < c->chats_index; ++i) {
+        GC_Chat *chat = &c->chats[i];
+
+        if (chat->connection_state == CS_LEAVING
+                && memcmp(chat_id, get_chat_id(chat->chat_public_key), CHAT_ID_SIZE) == 0) {
+            group_delete(c, chat);
+            return;
+        }
+    }
+}
+
 int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, size_t nick_length, const uint8_t *passwd,
                   uint16_t passwd_len)
 {
@@ -8121,6 +8172,8 @@ int gc_group_join(GC_Session *c, const uint8_t *chat_id, const uint8_t *nick, si
         const int ret = gc_rejoin_group(c, existing_group, passwd, passwd_len);
         return ret != 0 ? -6 : existing_group->group_number;
     }
+
+    delete_left_group(c, chat_id);
 
     if (getfriend_id(c->messenger, chat_id) != -1) {
         return -2;
@@ -8586,6 +8639,8 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
         return existing_group->group_number;
     }
 
+    delete_left_group(c, chat_id);
+
     const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
 
     if (group_number == -1) {
@@ -8712,8 +8767,18 @@ static void group_delete(GC_Session *c, GC_Chat *chat)
 
 int gc_group_exit(GC_Session *c, GC_Chat *chat, const uint8_t *message, uint16_t length)
 {
-    chat->flag_exit = true;
-    return group_can_handle_packets(chat) ? send_gc_self_exit(chat, message, length) : 0;
+    if (!group_can_handle_packets(chat)) {
+        chat->flag_exit = true;
+        return 0;
+    }
+
+    const int ret = send_gc_self_exit(chat, message, length);
+
+    // Peers see us quit when the exit message arrives. Keep the group until it's acked.
+    chat->connection_state = CS_LEAVING;
+    chat->exit_time = mono_time_get(chat->mono_time);
+
+    return ret;
 }
 
 non_null()
