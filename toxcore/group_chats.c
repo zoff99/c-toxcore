@@ -2466,10 +2466,15 @@ static uint16_t gc_make_sync_flags(const GC_Chat *chat, const GC_Connection *gco
         // depends on which peers the sender is connected to, and syncing
         // doesn't change that.
         const bool roles_checksum_news = !gconn->roles_checksum_synced || roles_checksum != gconn->synced_roles_checksum;
+        // Our list can have a higher version than the right one if we got it
+        // from a moderator who had already lost that role. Keep asking then,
+        // because we ignore the right one until we know about the demotion.
+        const bool ours_counts = sanctions_list_signed_by_mods(&chat->moderation);
 
         if ((sstate_version > chat->shared_state.version || screds_version > chat->moderation.sanctions_creds.version)
                 || (screds_version == chat->moderation.sanctions_creds.version
-                    && roles_checksum != self_roles_checksum && roles_checksum_news)) {
+                    && roles_checksum != self_roles_checksum && roles_checksum_news)
+                || (roles_checksum != self_roles_checksum && !ours_counts)) {
             sync_flags |= GF_STATE;
         }
     }
