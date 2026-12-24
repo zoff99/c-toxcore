@@ -5946,9 +5946,9 @@ static bool send_gc_oob_handshake_request(const GC_Chat *chat, const GC_Connecti
  * Returns peer_number of new connected peer on success.
  * Returns -1 on failure.
  */
-non_null()
-static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *sender_pk, const uint8_t *data,
-                                        uint16_t length)
+non_null(1, 3, 4) nullable(2)
+static int handle_gc_handshake_response(const GC_Chat *chat, const IP_Port *ipp,
+                                        const uint8_t *sender_pk, const uint8_t *data, uint16_t length)
 {
     // this should be checked at lower level; this is a redundant defense check. Ideally we should
     // guarantee that this can never happen in the future.
@@ -5967,6 +5967,11 @@ static int handle_gc_handshake_response(const GC_Chat *chat, const uint8_t *send
 
     if (gconn == nullptr) {
         return -1;
+    }
+
+    if (ipp != nullptr) {
+        gcc_set_ip_port(gconn, ipp);
+        gconn->last_received_direct_time = mono_time_get(chat->mono_time);
     }
 
     const uint8_t *sender_session_pk = data;
@@ -6112,7 +6117,10 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
         return -1;
     }
 
-    gcc_set_ip_port(gconn, ipp);
+    if (ipp != nullptr) {
+        gcc_set_ip_port(gconn, ipp);
+        gconn->last_received_direct_time = mono_time_get(chat->mono_time);
+    }
 
     Node_format node[GCA_MAX_ANNOUNCED_TCP_RELAYS];
     const int processed = ENC_PUBLIC_KEY_SIZE + SIG_PUBLIC_KEY_SIZE + 1 + 1;
@@ -6217,23 +6225,13 @@ static int handle_gc_handshake_packet(GC_Chat *chat, const uint8_t *sender_pk, c
     if (handshake_type == GH_REQUEST) {
         peer_number = handle_gc_handshake_request(chat, ipp, sender_pk, real_data, real_len);
     } else if (handshake_type == GH_RESPONSE) {
-        peer_number = handle_gc_handshake_response(chat, sender_pk, real_data, real_len);
+        peer_number = handle_gc_handshake_response(chat, ipp, sender_pk, real_data, real_len);
     } else {
         free(data);
         return -1;
     }
 
     free(data);
-
-    GC_Connection *gconn = get_gc_connection(chat, peer_number);
-
-    if (gconn == nullptr) {
-        return -1;
-    }
-
-    if (direct_conn) {
-        gconn->last_received_direct_time = mono_time_get(chat->mono_time);
-    }
 
     return peer_number;
 }
