@@ -7490,10 +7490,12 @@ static void do_gc_tcp(const GC_Session *c, GC_Chat *chat, void *userdata)
         set_tcp_connection_to_status(chat->tcp_conn, gconn->tcp_connection_num, tcp_set);
     }
 
+    const uint32_t main_tcp_connected_count = tcp_connected_relays_count(nc_get_tcp_c(c->messenger->net_crypto));
+
     if (mono_time_is_timeout(chat->mono_time, chat->last_checked_tcp_relays, TCP_RELAYS_CHECK_INTERVAL)
-            && tcp_connected_relays_count(chat->tcp_conn) != chat->connected_tcp_relays) {
+            && main_tcp_connected_count != chat->connected_tcp_relays) {
         add_tcp_relays_to_chat(c, chat);
-        chat->connected_tcp_relays = tcp_connected_relays_count(chat->tcp_conn);
+        chat->connected_tcp_relays = main_tcp_connected_count;
         chat->last_checked_tcp_relays = mono_time_get(chat->mono_time);
     }
 }
