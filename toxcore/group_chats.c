@@ -3475,15 +3475,25 @@ static bool broadcast_gc_sanctions_list(const GC_Chat *chat)
 /** @brief Re-signs all sanctions list entries signed by public_sig_key and broadcasts
  * the updated sanctions list to all group peers.
  *
+ * Also does this if public_sig_key only signed the list as a whole. New peers couldn't
+ * verify it anymore.
+ *
  * Returns true on success.
  */
 non_null()
 static bool update_gc_sanctions_list(GC_Chat *chat, const uint8_t *public_sig_key)
 {
+    const bool signed_list = memcmp(chat->moderation.sanctions_creds.sig_pk, public_sig_key, SIG_PUBLIC_KEY_SIZE) == 0;
     const uint16_t num_replaced = sanctions_list_replace_sig(&chat->moderation, public_sig_key);
 
     if (num_replaced == 0) {
-        return true;
+        if (!signed_list) {
+            return true;
+        }
+
+        if (!sanctions_list_make_creds(&chat->moderation)) {
+            return false;
+        }
     }
 
     return broadcast_gc_sanctions_list(chat);
