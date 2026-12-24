@@ -3307,8 +3307,8 @@ void do_messenger(Messenger *m, void *userdata)
 
             if (msgfptr != nullptr) {
                 char id_str[IDSTRING_LEN];
-                LOGGER_TRACE(m->log, "F[%2u:%2u] <%s> %s",
-                             dht2m[friend_idx], friend_idx, msgfptr->name,
+                LOGGER_TRACE(m->log, "F[%2u:%2u] <%.*s> %s",
+                             dht2m[friend_idx], friend_idx, msgfptr->name_length, msgfptr->name,
                              id_to_string(msgfptr->real_pk, id_str, sizeof(id_str)));
             } else {
                 char id_str[IDSTRING_LEN];
