@@ -326,6 +326,7 @@ typedef struct GC_Chat {
     int         friend_connection_id;  // identifier for group's messenger friend connection
 
     bool        flag_exit;  // true if the group will be deleted after the next do_gc() iteration
+    uint64_t    exit_time;  // when we left the group, in CS_LEAVING
 } GC_Chat;
 
 #ifndef MESSENGER_DEFINED
