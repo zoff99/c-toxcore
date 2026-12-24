@@ -830,7 +830,12 @@ int net_recv(const Network *ns, const Logger *log,
              Socket sock, uint8_t *buf, size_t len, const IP_Port *ip_port)
 {
     const int res = ns->funcs->recv(ns->obj, sock.sock, buf, len);
-    loglogdata(log, "=>T", buf, len, ip_port, res);
+
+    /* Only log the bytes we received. On failure, there's nothing to log. */
+    if (res > 0) {
+        loglogdata(log, "=>T", buf, res, ip_port, res);
+    }
+
     return res;
 }
 
