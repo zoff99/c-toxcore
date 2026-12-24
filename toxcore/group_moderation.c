@@ -21,6 +21,11 @@
 #include "network.h"
 #include "util.h"
 
+static int compare_signatures(const void *a, const void *b)
+{
+    return memcmp(a, b, SIGNATURE_SIZE);
+}
+
 static int compare_sig_pks(const void *a, const void *b)
 {
     return memcmp(a, b, SIG_PUBLIC_KEY_SIZE);
@@ -444,6 +449,8 @@ static bool sanctions_list_make_hash(const Mod_Sanction *sanctions, uint32_t new
     for (uint16_t i = 0; i < num_sanctions; ++i) {
         memcpy(&data[i * SIGNATURE_SIZE], sanctions[i].signature, SIGNATURE_SIZE);
     }
+
+    qsort(data, num_sanctions, SIGNATURE_SIZE, compare_signatures);
 
     memcpy(&data[sig_data_size], &new_version, sizeof(uint32_t));
     crypto_sha256(hash, data, data_buf_size);
