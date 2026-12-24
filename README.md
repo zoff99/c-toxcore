@@ -1,6 +1,6 @@
 #### Recommended Tox Clients
 
-<a href="https://github.com/Zoxcore/trifa_material/releases"><img src="https://github.com/Zoxcore/trifa_material/releases/download/nightly/screenshot-macos.png" height="200"></a>
+<a href="https://github.com/Zoxcore/trifa_material/releases"><img src="https://github.com/Zoxcore/trifa_material/releases/download/nightly/screenshot-linux-tor.png" height="200"></a>
 <a href="https://f-droid.org/app/com.zoffcc.applications.trifa"><img src="https://raw.githubusercontent.com/zoff99/ToxAndroidRefImpl/zoff99/dev003/doc/mockup_004a.png" height="200">
 
 #### 🚀 Featured Applications
