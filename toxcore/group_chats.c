@@ -1856,11 +1856,6 @@ static int handle_gc_sync_response(const GC_Session *c, GC_Chat *chat, uint32_t 
 
     ++gconn->sync_responses;
 
-    if (chat->connection_state == CS_CONNECTED && get_gc_confirmed_numpeers(chat) >= chat->shared_state.maxpeers
-            && !peer_is_founder(chat, peer_number)) {
-        return -1;
-    }
-
     if (length > 0) {
         if (!unpack_gc_sync_announce(chat, data, length)) {
             return -1;
@@ -1873,6 +1868,14 @@ static int handle_gc_sync_response(const GC_Session *c, GC_Chat *chat, uint32_t 
 
     if (gconn == nullptr) {
         return -2;
+    }
+
+    /* If the group is full, we only allow already confirmed peers to sync.
+     * This prevents disconnecting existing peers during re-syncing.
+     */
+    if (!gconn->confirmed && get_gc_confirmed_numpeers(chat) >= chat->shared_state.maxpeers
+            && !peer_is_founder(chat, peer_number)) {
+        return -1;
     }
 
     if (!send_gc_peer_exchange(chat, gconn)) {
