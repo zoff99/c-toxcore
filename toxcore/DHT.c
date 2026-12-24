@@ -2750,7 +2750,7 @@ DHT *new_dht(const Logger *log, const Random *rng, const Network *ns, Mono_Time 
     dht->hole_punching_enabled = hole_punching_enabled;
     dht->lan_discovery_enabled = lan_discovery_enabled;
 
-    dht->ping = ping_new(mono_time, rng, dht);
+    dht->ping = ping_new(mono_time, log, rng, dht);
 
     if (dht->ping == nullptr) {
         kill_dht(dht);
