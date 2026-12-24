@@ -31,6 +31,13 @@ static int compare_sig_pks(const void *a, const void *b)
     return memcmp(a, b, SIG_PUBLIC_KEY_SIZE);
 }
 
+static int compare_sanctions(const void *a, const void *b)
+{
+    const Mod_Sanction *sa = (const Mod_Sanction *)a;
+    const Mod_Sanction *sb = (const Mod_Sanction *)b;
+    return memcmp(sa->signature, sb->signature, SIGNATURE_SIZE);
+}
+
 static int compare_mod_pointers(const void *a, const void *b)
 {
     const uint8_t *const *mod_a = (const uint8_t *const *)a;
@@ -620,6 +627,8 @@ static bool sanctions_apply_new(Moderation *moderation, Mod_Sanction *new_sancti
 
         moderation->sanctions_creds = *new_creds;
     }
+
+    qsort(new_sanctions, num_sanctions, sizeof(Mod_Sanction), compare_sanctions);
 
     sanctions_list_cleanup(moderation);
     moderation->sanctions = new_sanctions;
