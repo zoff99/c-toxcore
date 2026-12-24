@@ -37,12 +37,6 @@
 struct Mono_Time {
     uint64_t cur_time;
     uint64_t base_time;
-#ifdef OS_WIN32
-    /* protect `last_clock_update` and `last_clock_mono` from concurrent access */
-    pthread_mutex_t last_clock_lock;
-    uint32_t last_clock_mono;
-    bool last_clock_update;
-#endif
 
 #ifndef ESP_PLATFORM
     /* protect `time` from concurrent access */
@@ -53,42 +47,38 @@ struct Mono_Time {
     void *user_data;
 };
 
-#ifdef OS_WIN32
-non_null()
-static uint64_t current_time_monotonic_default(void *user_data)
-{
-    Mono_Time *const mono_time = (Mono_Time *)user_data;
-
-    /* Must hold mono_time->last_clock_lock here */
-
-    /* GetTickCount provides only a 32 bit counter, but we can't use
-     * GetTickCount64 for backwards compatibility, so we handle wraparound
-     * ourselves.
-     */
-    const uint32_t ticks = GetTickCount();
-
-    /* the higher 32 bits count the number of wrap arounds */
-    uint64_t old_ovf = mono_time->cur_time & ~((uint64_t)UINT32_MAX);
-
-    /* Check if time has decreased because of 32 bit wrap from GetTickCount() */
-    if (ticks < mono_time->last_clock_mono) {
-        /* account for overflow */
-        old_ovf += UINT32_MAX + UINT64_C(1);
-    }
-
-    if (mono_time->last_clock_update) {
-        mono_time->last_clock_mono = ticks;
-        mono_time->last_clock_update = false;
-    }
-
-    /* splice the low and high bits back together */
-    return old_ovf + ticks;
-}
-#else // !OS_WIN32
 static uint64_t timespec_to_u64(struct timespec clock_mono)
 {
     return 1000ULL * clock_mono.tv_sec + (clock_mono.tv_nsec / 1000000ULL);
 }
+
+#ifdef OS_WIN32
+non_null()
+static uint64_t current_time_monotonic_default(void *user_data)
+{
+    LARGE_INTEGER freq;
+    LARGE_INTEGER count;
+
+    if (!QueryPerformanceFrequency(&freq)) {
+        return 0;
+    }
+
+    if (!QueryPerformanceCounter(&count)) {
+        return 0;
+    }
+
+    struct timespec sp = {0};
+    sp.tv_sec = count.QuadPart / freq.QuadPart;
+
+    if (freq.QuadPart < 1000000000) {
+        sp.tv_nsec = (count.QuadPart % freq.QuadPart) * 1000000000 / freq.QuadPart;
+    } else {
+        sp.tv_nsec = (long)((count.QuadPart % freq.QuadPart) * (1000000000.0 / freq.QuadPart));
+    }
+
+    return timespec_to_u64(sp);
+}
+#else // !OS_WIN32
 #ifdef __APPLE__
 non_null()
 static uint64_t current_time_monotonic_default(void *user_data)
@@ -147,19 +137,6 @@ Mono_Time *mono_time_new(mono_time_current_time_cb *current_time_callback, void 
 
     mono_time_set_current_time_callback(mono_time, current_time_callback, user_data);
 
-#ifdef OS_WIN32
-
-    mono_time->last_clock_mono = 0;
-    mono_time->last_clock_update = false;
-
-    if (pthread_mutex_init(&mono_time->last_clock_lock, nullptr) < 0) {
-        free(mono_time->time_update_lock);
-        free(mono_time);
-        return nullptr;
-    }
-
-#endif
-
     mono_time->cur_time = 0;
 #ifdef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     // Maximum reproducibility. Never return time = 0.
@@ -178,9 +155,6 @@ void mono_time_free(Mono_Time *mono_time)
     if (mono_time == nullptr) {
         return;
     }
-#ifdef OS_WIN32
-    pthread_mutex_destroy(&mono_time->last_clock_lock);
-#endif
 #ifndef ESP_PLATFORM
     pthread_rwlock_destroy(mono_time->time_update_lock);
     free(mono_time->time_update_lock);
@@ -191,16 +165,8 @@ void mono_time_free(Mono_Time *mono_time)
 void mono_time_update(Mono_Time *mono_time)
 {
     uint64_t cur_time = 0;
-#ifdef OS_WIN32
-    /* we actually want to update the overflow state of mono_time here */
-    pthread_mutex_lock(&mono_time->last_clock_lock);
-    mono_time->last_clock_update = true;
-#endif
     cur_time = mono_time->current_time_callback(mono_time->user_data) / 1000ULL;
     cur_time += mono_time->base_time;
-#ifdef OS_WIN32
-    pthread_mutex_unlock(&mono_time->last_clock_lock);
-#endif
 
 #ifndef ESP_PLATFORM
     pthread_rwlock_wrlock(mono_time->time_update_lock);
@@ -251,15 +217,5 @@ void mono_time_set_current_time_callback(Mono_Time *mono_time,
  */
 uint64_t current_time_monotonic(Mono_Time *mono_time)
 {
-    /* For WIN32 we don't want to change overflow state of mono_time here */
-#ifdef OS_WIN32
-    /* We don't want to update the overflow state of mono_time here,
-     * but must protect against other threads */
-    pthread_mutex_lock(&mono_time->last_clock_lock);
-#endif
-    const uint64_t cur_time = mono_time->current_time_callback(mono_time->user_data);
-#ifdef OS_WIN32
-    pthread_mutex_unlock(&mono_time->last_clock_lock);
-#endif
-    return cur_time;
+    return mono_time->current_time_callback(mono_time->user_data);
 }
