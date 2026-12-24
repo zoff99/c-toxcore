@@ -237,6 +237,10 @@ GC_Connection *get_gc_connection(const GC_Chat *chat, int peer_number)
 /** Returns the amount of empty padding a packet of designated length should have. */
 static uint16_t group_packet_padding_length(uint16_t length)
 {
+    if (length >= MAX_GC_PACKET_CHUNK_SIZE) {
+        return 0;
+    }
+
     return (MAX_GC_PACKET_CHUNK_SIZE - length) % GC_MAX_PACKET_PADDING;
 }
 
