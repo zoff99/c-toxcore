@@ -21,6 +21,18 @@
 #include "network.h"
 #include "util.h"
 
+static int compare_sig_pks(const void *a, const void *b)
+{
+    return memcmp(a, b, SIG_PUBLIC_KEY_SIZE);
+}
+
+static int compare_mod_pointers(const void *a, const void *b)
+{
+    const uint8_t *const *mod_a = (const uint8_t *const *)a;
+    const uint8_t *const *mod_b = (const uint8_t *const *)b;
+    return memcmp(*mod_a, *mod_b, SIG_PUBLIC_KEY_SIZE);
+}
+
 static_assert(MOD_SANCTIONS_CREDS_SIZE <= MAX_PACKET_SIZE_NO_HEADERS,
               "MOD_SANCTIONS_CREDS_SIZE must be <= the maximum allowed payload size");
 static_assert(MOD_MAX_NUM_SANCTIONS * MOD_SANCTION_PACKED_SIZE + MOD_SANCTIONS_CREDS_SIZE <= MAX_PACKET_SIZE_NO_HEADERS,
@@ -72,6 +84,8 @@ int mod_list_unpack(Moderation *moderation, const uint8_t *data, uint16_t length
     moderation->mod_list = tmp_list;
     moderation->num_mods = num_mods;
 
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
+
     return unpacked_len;
 }
 
@@ -105,6 +119,8 @@ bool mod_list_make_hash(const Moderation *moderation, uint8_t *hash)
     }
 
     mod_list_pack(moderation, data);
+
+    qsort(data, moderation->num_mods, SIG_PUBLIC_KEY_SIZE, compare_sig_pks);
 
     mod_list_get_data_hash(hash, data, data_buf_size);
 
@@ -171,6 +187,8 @@ bool mod_list_remove_index(Moderation *moderation, uint16_t index)
         moderation->mod_list = tmp_list;
     }
 
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
+
     return true;
 }
 
@@ -213,6 +231,8 @@ bool mod_list_add_entry(Moderation *moderation, const uint8_t *mod_data)
 
     memcpy(tmp_list[moderation->num_mods], mod_data, MOD_LIST_ENTRY_SIZE);
     ++moderation->num_mods;
+
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
 
     return true;
 }
