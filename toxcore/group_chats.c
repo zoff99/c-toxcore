@@ -6043,7 +6043,7 @@ static bool send_gc_handshake_response(const GC_Chat *chat, GC_Connection *gconn
  * Return new peer's peer_number on success.
  * Return -1 on failure.
  */
-#define GC_NEW_PEER_CONNECTION_LIMIT 10
+#define GC_NEW_PEER_CONNECTION_LIMIT 32
 non_null(1, 3, 4) nullable(2)
 static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const uint8_t *sender_pk,
                                        const uint8_t *data, uint16_t length)
