@@ -8412,7 +8412,11 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
                                        nullptr, data + ENC_PUBLIC_KEY_SIZE + CHAT_ID_SIZE,
                                        length - GC_JOIN_DATA_LENGTH, true);
 
-    const bool copy_ip_port_result = copy_friend_ip_port_to_gconn(c->messenger, friend_number, gconn);
+    bool has_ip_port = gcc_ip_port_is_set(gconn);
+
+    if (!has_ip_port) {
+        has_ip_port = copy_friend_ip_port_to_gconn(c->messenger, friend_number, gconn);
+    }
 
     uint32_t tcp_relays_added = 0;
 
@@ -8422,7 +8426,7 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
         LOGGER_WARNING(chat->log, "Invite confirm packet did not contain any TCP relays");
     }
 
-    if (tcp_relays_added == 0 && !copy_ip_port_result) {
+    if (tcp_relays_added == 0 && !has_ip_port) {
         LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
         return -5;
     }
@@ -8479,9 +8483,13 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
     Node_format tcp_relays[GCC_MAX_TCP_SHARED_RELAYS];
     const uint32_t num_tcp_relays = tcp_copy_connected_relays(chat->tcp_conn, tcp_relays, GCC_MAX_TCP_SHARED_RELAYS);
 
-    const bool copy_ip_port_result = copy_friend_ip_port_to_gconn(m, friend_number, gconn);
+    bool has_ip_port = gcc_ip_port_is_set(gconn);
 
-    if (num_tcp_relays == 0 && !copy_ip_port_result) {
+    if (!has_ip_port) {
+        has_ip_port = copy_friend_ip_port_to_gconn(m, friend_number, gconn);
+    }
+
+    if (num_tcp_relays == 0 && !has_ip_port) {
         return true;
     }
 
@@ -8494,7 +8502,7 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
     if (num_tcp_relays > 0) {
         const uint32_t tcp_relays_added = add_gc_tcp_relays(chat, gconn, tcp_relays, num_tcp_relays);
 
-        if (tcp_relays_added == 0 && !copy_ip_port_result) {
+        if (tcp_relays_added == 0 && !has_ip_port) {
             LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
             return true;
         }
@@ -8502,7 +8510,7 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
         const int nodes_len = pack_nodes(chat->log, out_data + len, sizeof(out_data) - len, tcp_relays,
                                          (uint16_t)num_tcp_relays);
 
-        if (nodes_len <= 0 && !copy_ip_port_result) {
+        if (nodes_len <= 0 && !has_ip_port) {
             return true;
         }
 
