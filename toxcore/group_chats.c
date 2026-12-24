@@ -8735,9 +8735,16 @@ void kill_dht_groupchats(GC_Session *c)
     free(c);
 }
 
+/** @brief Return true if the chat is a group we're in, not an empty entry or a group we left. */
+non_null()
+static bool group_is_present(const GC_Chat *chat)
+{
+    return chat->connection_state != CS_NONE && chat->connection_state != CS_LEAVING;
+}
+
 bool gc_group_is_valid(const GC_Chat *chat)
 {
-    return chat->connection_state != CS_NONE && chat->shared_state.version > 0;
+    return group_is_present(chat) && chat->shared_state.version > 0;
 }
 
 /** Return true if `group_number` designates an active group in session `c`. */
@@ -8751,7 +8758,7 @@ static bool group_number_valid(const GC_Session *c, int group_number)
         return false;
     }
 
-    return c->chats[group_number].connection_state != CS_NONE;
+    return group_is_present(&c->chats[group_number]);
 }
 
 uint32_t gc_count_groups(const GC_Session *c)
@@ -8786,7 +8793,7 @@ uint32_t copy_grouplist(const GC_Session *c, uint32_t *out_list, uint32_t list_s
             break;  /* Abandon ship */
         }
 
-        if (c->chats[i].connection_state != CS_NONE) {
+        if (group_is_present(&c->chats[i])) {
             out_list[ret] = i;
             ++ret;
         }
@@ -8882,7 +8889,7 @@ GC_Chat *gc_get_group_by_public_key(const GC_Session *c, const uint8_t *public_k
     for (uint32_t i = 0; i < c->chats_index; ++i) {
         GC_Chat *chat = &c->chats[i];
 
-        if (chat->connection_state == CS_NONE) {
+        if (!group_is_present(chat)) {
             continue;
         }
 
@@ -8900,7 +8907,7 @@ static bool group_exists(const GC_Session *c, const uint8_t *chat_id)
     for (uint32_t i = 0; i < c->chats_index; ++i) {
         const GC_Chat *chat = &c->chats[i];
 
-        if (chat->connection_state == CS_NONE) {
+        if (!group_is_present(chat)) {
             continue;
         }
 
