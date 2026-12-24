@@ -2121,14 +2121,20 @@ static void handle_friend_invite_packet(Messenger *m, uint32_t friendnumber, con
                 return;
             }
 
-            const int groupnumber = get_group_num(g_c, data[1 + sizeof(uint16_t)], data + 1 + sizeof(uint16_t) + 1);
+            const uint8_t type = data[1 + sizeof(uint16_t)];
+
+            if (type != GROUPCHAT_TYPE_TEXT && type != GROUPCHAT_TYPE_AV) {
+                return;
+            }
+
+            const int groupnumber = get_group_num(g_c, type, data + 1 + sizeof(uint16_t) + 1);
 
             const uint8_t *invite_data = data + 1;
             const uint16_t invite_length = length - 1;
 
             if (groupnumber == -1) {
                 if (g_c->invite_callback != nullptr) {
-                    g_c->invite_callback(m, friendnumber, invite_data[sizeof(uint16_t)], invite_data, invite_length, userdata);
+                    g_c->invite_callback(m, friendnumber, type, invite_data, invite_length, userdata);
                 }
 
                 return;
