@@ -987,6 +987,7 @@ Friend_Connections *new_friend_connections(
 
         if (temp->broadcast == nullptr) {
             LOGGER_ERROR(logger, "could not initialise LAN discovery");
+            temp->local_discovery_enabled = false;
         }
     }
 
