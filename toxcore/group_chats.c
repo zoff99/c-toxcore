@@ -6101,15 +6101,7 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
             }
 
             gconn->handshaked = false;
-            LOGGER_DEBUG(chat->log, "Handshaked peer sent a handshake request");
-            return -1;
-        }
-
-        // peers sent handshake request at same time so the closer peer becomes the requestor
-        // and ignores the request packet while further peer continues on with the response
-        if (gconn->self_is_closer) {
-            LOGGER_DEBUG(chat->log, "Simultaneous handshake requests; other peer is closer");
-            return 0;
+            LOGGER_DEBUG(chat->log, "Handshaked peer %d sent a handshake request; re-handshaking", peer_number);
         }
     }
 
