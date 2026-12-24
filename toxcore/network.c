@@ -2145,9 +2145,11 @@ static const char *net_strerror_r(int error, char *tmp, size_t tmp_size)
 
     if (errno != 0) {
         snprintf(tmp, tmp_size, "error %d (strerror_r failed with errno %d)", error, errno);
+    } else if (retstr != tmp) {
+        snprintf(tmp, tmp_size, "%s", retstr);
     }
 
-    return retstr;
+    return tmp;
 }
 #else
 non_null()
