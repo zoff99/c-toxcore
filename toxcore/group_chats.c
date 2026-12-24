@@ -852,6 +852,21 @@ static int saved_peer_index(const GC_Chat *chat, const uint8_t *public_key)
     return -1;
 }
 
+/** @brief Removes entry containing `public_key` from the saved peers list. */
+non_null()
+static void saved_peers_remove_entry(GC_Chat *chat, const uint8_t *public_key)
+{
+    const int idx = saved_peer_index(chat, public_key);
+
+    if (idx < 0) {
+        return;
+    }
+
+    chat->saved_peers[idx] = (GC_SavedPeerInfo) {
+        0
+    };
+}
+
 /** @brief Returns the index of the first vacant entry in saved peers list.
  *
  * If `public_key` is non-null and already exists in the list, its index will be returned.
@@ -7020,6 +7035,10 @@ static bool peer_delete(const GC_Session *c, GC_Chat *chat, uint32_t peer_number
 
     assert(nick_length <= MAX_GC_NICK_SIZE);
     memcpy(nick, peer->nick, nick_length);
+
+    if (exit_info.exit_type == GC_EXIT_TYPE_KICKED) {
+        saved_peers_remove_entry(chat, get_enc_key(peer->gconn.addr.public_key));
+    }
 
     gcc_peer_cleanup(&peer->gconn);
 
