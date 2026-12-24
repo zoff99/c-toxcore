@@ -581,6 +581,8 @@ int main(int argc, char *argv[])
             last_LANdiscovery = mono_time_get(mono_time);
         }
 
+        do_gca(mono_time, group_announce);
+
         if (enable_tcp_relay) {
             do_TCP_server(tcp_server, mono_time);
         }
