@@ -922,6 +922,10 @@ void set_friend_request_callback(Friend_Connections *fr_c, fr_request_cb *fr_req
 int send_friend_request_packet(Friend_Connections *fr_c, int friendcon_id, uint32_t nospam_num, const uint8_t *data,
                                uint16_t length)
 {
+    // FIXME: This max packet size is too large to be handled by receiving clients
+    // when sent via the onion. We currently limit the length at a higher level, but
+    // this bounds check should be fixed to represent the max size of a packet that
+    // the onion client can handle.
     if (1 + sizeof(nospam_num) + length > ONION_CLIENT_MAX_DATA_SIZE || length == 0) {
         return -1;
     }
@@ -983,6 +987,7 @@ Friend_Connections *new_friend_connections(
 
         if (temp->broadcast == nullptr) {
             LOGGER_ERROR(logger, "could not initialise LAN discovery");
+            temp->local_discovery_enabled = false;
         }
     }
 
@@ -1075,6 +1080,11 @@ void kill_friend_connections(Friend_Connections *fr_c)
 
     for (uint32_t i = 0; i < fr_c->num_cons; ++i) {
         kill_friend_connection(fr_c, i);
+    }
+
+    // there might be allocated NONE connections
+    if (fr_c->conns != nullptr) {
+        free(fr_c->conns);
     }
 
     lan_discovery_kill(fr_c->broadcast);

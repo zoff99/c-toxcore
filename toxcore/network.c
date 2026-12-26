@@ -273,9 +273,11 @@ static int make_family(Family tox_family)
 {
     switch (tox_family.value) {
         case TOX_AF_INET:
+        case TCP_INET:
             return AF_INET;
 
         case TOX_AF_INET6:
+        case TCP_INET6:
             return AF_INET6;
 
         case TOX_AF_UNSPEC:
@@ -830,7 +832,12 @@ int net_recv(const Network *ns, const Logger *log,
              Socket sock, uint8_t *buf, size_t len, const IP_Port *ip_port)
 {
     const int res = ns->funcs->recv(ns->obj, sock.sock, buf, len);
-    loglogdata(log, "=>T", buf, len, ip_port, res);
+
+    /* Only log the bytes we received. On failure, there's nothing to log. */
+    if (res > 0) {
+        loglogdata(log, "=>T", buf, res, ip_port, res);
+    }
+
     return res;
 }
 
@@ -882,7 +889,11 @@ bool set_socket_nosigpipe(const Network *ns, Socket sock)
 bool set_socket_reuseaddr(const Network *ns, Socket sock)
 {
     int set = 1;
+#if defined(OS_WIN32)
+    return net_setsockopt(ns, sock, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, &set, sizeof(set)) == 0;
+#else
     return net_setsockopt(ns, sock, SOL_SOCKET, SO_REUSEADDR, &set, sizeof(set)) == 0;
+#endif /* OS_WIN32 */
 }
 
 bool set_socket_dualstack(const Network *ns, Socket sock)
@@ -1476,6 +1487,69 @@ bool ipport_equal(const IP_Port *a, const IP_Port *b)
     return ip_equal(&a->ip, &b->ip);
 }
 
+non_null()
+static int ip4_cmp(const IP4 *a, const IP4 *b)
+{
+    return cmp_uint(a->uint32, b->uint32);
+}
+
+non_null()
+static int ip6_cmp(const IP6 *a, const IP6 *b)
+{
+    const int res = cmp_uint(a->uint64[0], b->uint64[0]);
+
+    if (res != 0) {
+        return res;
+    }
+
+    return cmp_uint(a->uint64[1], b->uint64[1]);
+}
+
+non_null()
+static int ip_cmp(const IP *a, const IP *b)
+{
+    const int res = cmp_uint(a->family.value, b->family.value);
+
+    if (res != 0) {
+        return res;
+    }
+
+    switch (a->family.value) {
+        case TOX_AF_UNSPEC:
+            return 0;
+
+        case TOX_AF_INET:
+        case TCP_INET:
+        case TOX_TCP_INET:
+            return ip4_cmp(&a->ip.v4, &b->ip.v4);
+
+        case TOX_AF_INET6:
+        case TCP_INET6:
+        case TOX_TCP_INET6:
+        case TCP_SERVER_FAMILY:  // these happen to be ipv6 according to TCP_server.c.
+        case TCP_CLIENT_FAMILY:
+            return ip6_cmp(&a->ip.v6, &b->ip.v6);
+    }
+
+    // Invalid, we don't compare any further and consider them equal.
+    return 0;
+}
+
+int ipport_cmp_handler(const void *a, const void *b, size_t size)
+{
+    const IP_Port *ipp_a = (const IP_Port *)a;
+    const IP_Port *ipp_b = (const IP_Port *)b;
+    assert(size == sizeof(IP_Port));
+
+    const int ip_res = ip_cmp(&ipp_a->ip, &ipp_b->ip);
+
+    if (ip_res != 0) {
+        return ip_res;
+    }
+
+    return cmp_uint(ipp_a->port, ipp_b->port);
+}
+
 /** nulls out ip */
 void ip_reset(IP *ip)
 {
@@ -1584,14 +1658,14 @@ bool ip_parse_addr(const IP *ip, char *address, size_t length)
         return false;
     }
 
-    if (net_family_is_ipv4(ip->family)) {
+    if (net_family_is_ipv4(ip->family) || net_family_is_tcp_ipv4(ip->family)) {
         struct in_addr addr;
         assert(make_family(ip->family) == AF_INET);
         fill_addr4(&ip->ip.v4, &addr);
         return inet_ntop4(&addr, address, length) != nullptr;
     }
 
-    if (net_family_is_ipv6(ip->family)) {
+    if (net_family_is_ipv6(ip->family) || net_family_is_tcp_ipv6(ip->family)) {
         struct in6_addr addr;
         assert(make_family(ip->family) == AF_INET6);
         fill_addr6(&ip->ip.v6, &addr);
@@ -2077,9 +2151,11 @@ static const char *net_strerror_r(int error, char *tmp, size_t tmp_size)
 
     if (errno != 0) {
         snprintf(tmp, tmp_size, "error %d (strerror_r failed with errno %d)", error, errno);
+    } else if (retstr != tmp) {
+        snprintf(tmp, tmp_size, "%s", retstr);
     }
 
-    return retstr;
+    return tmp;
 }
 #else
 non_null()

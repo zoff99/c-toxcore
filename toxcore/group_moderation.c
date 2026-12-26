@@ -21,6 +21,30 @@
 #include "network.h"
 #include "util.h"
 
+static int compare_signatures(const void *a, const void *b)
+{
+    return memcmp(a, b, SIGNATURE_SIZE);
+}
+
+static int compare_sig_pks(const void *a, const void *b)
+{
+    return memcmp(a, b, SIG_PUBLIC_KEY_SIZE);
+}
+
+static int compare_sanctions(const void *a, const void *b)
+{
+    const Mod_Sanction *sa = (const Mod_Sanction *)a;
+    const Mod_Sanction *sb = (const Mod_Sanction *)b;
+    return memcmp(sa->signature, sb->signature, SIGNATURE_SIZE);
+}
+
+static int compare_mod_pointers(const void *a, const void *b)
+{
+    const uint8_t *const *mod_a = (const uint8_t *const *)a;
+    const uint8_t *const *mod_b = (const uint8_t *const *)b;
+    return memcmp(*mod_a, *mod_b, SIG_PUBLIC_KEY_SIZE);
+}
+
 static_assert(MOD_SANCTIONS_CREDS_SIZE <= MAX_PACKET_SIZE_NO_HEADERS,
               "MOD_SANCTIONS_CREDS_SIZE must be <= the maximum allowed payload size");
 static_assert(MOD_MAX_NUM_SANCTIONS * MOD_SANCTION_PACKED_SIZE + MOD_SANCTIONS_CREDS_SIZE <= MAX_PACKET_SIZE_NO_HEADERS,
@@ -39,7 +63,7 @@ uint16_t mod_list_packed_size(const Moderation *moderation)
 
 int mod_list_unpack(Moderation *moderation, const uint8_t *data, uint16_t length, uint16_t num_mods)
 {
-    if (length < num_mods * MOD_LIST_ENTRY_SIZE) {
+    if (length != num_mods * MOD_LIST_ENTRY_SIZE) {
         return -1;
     }
 
@@ -71,6 +95,8 @@ int mod_list_unpack(Moderation *moderation, const uint8_t *data, uint16_t length
 
     moderation->mod_list = tmp_list;
     moderation->num_mods = num_mods;
+
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
 
     return unpacked_len;
 }
@@ -105,6 +131,8 @@ bool mod_list_make_hash(const Moderation *moderation, uint8_t *hash)
     }
 
     mod_list_pack(moderation, data);
+
+    qsort(data, moderation->num_mods, SIG_PUBLIC_KEY_SIZE, compare_sig_pks);
 
     mod_list_get_data_hash(hash, data, data_buf_size);
 
@@ -171,6 +199,8 @@ bool mod_list_remove_index(Moderation *moderation, uint16_t index)
         moderation->mod_list = tmp_list;
     }
 
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
+
     return true;
 }
 
@@ -213,6 +243,8 @@ bool mod_list_add_entry(Moderation *moderation, const uint8_t *mod_data)
 
     memcpy(tmp_list[moderation->num_mods], mod_data, MOD_LIST_ENTRY_SIZE);
     ++moderation->num_mods;
+
+    qsort(moderation->mod_list, moderation->num_mods, sizeof(uint8_t *), compare_mod_pointers);
 
     return true;
 }
@@ -400,7 +432,7 @@ int sanctions_list_unpack(Mod_Sanction *sanctions, Mod_Sanction_Creds *creds, ui
  */
 non_null(4) nullable(1)
 static bool sanctions_list_make_hash(const Mod_Sanction *sanctions, uint32_t new_version, uint16_t num_sanctions,
-                                     uint8_t *hash)
+                                     bool sort, uint8_t *hash)
 {
     if (num_sanctions == 0 || sanctions == nullptr) {
         memset(hash, 0, MOD_SANCTION_HASH_SIZE);
@@ -423,6 +455,10 @@ static bool sanctions_list_make_hash(const Mod_Sanction *sanctions, uint32_t new
 
     for (uint16_t i = 0; i < num_sanctions; ++i) {
         memcpy(&data[i * SIGNATURE_SIZE], sanctions[i].signature, SIGNATURE_SIZE);
+    }
+
+    if (sort) {
+        qsort(data, num_sanctions, SIGNATURE_SIZE, compare_signatures);
     }
 
     memcpy(&data[sig_data_size], &new_version, sizeof(uint32_t));
@@ -486,7 +522,7 @@ bool sanctions_list_make_creds(Moderation *moderation)
     uint8_t hash[MOD_SANCTION_HASH_SIZE];
 
     if (!sanctions_list_make_hash(moderation->sanctions, moderation->sanctions_creds.version,
-                                  moderation->num_sanctions, hash)) {
+                                  moderation->num_sanctions, true, hash)) {
         moderation->sanctions_creds = old_creds;
         return false;
     }
@@ -511,7 +547,7 @@ bool sanctions_list_make_creds(Moderation *moderation)
  * - the signature for the hash was made by the owner of the public signature key.
  * - the received hash matches our own hash of the new sanctions list
  * - the received checksum matches the received hash
- * - the new version is >= our current version
+ * - the new version is >= our current version (if our list still counts)
  *
  * Returns true on success.
  */
@@ -526,13 +562,22 @@ static bool sanctions_creds_validate(const Moderation *moderation, const Mod_San
 
     uint8_t hash[MOD_SANCTION_HASH_SIZE];
 
-    if (!sanctions_list_make_hash(sanctions, creds->version, num_sanctions, hash)) {
+    if (!sanctions_list_make_hash(sanctions, creds->version, num_sanctions, true, hash)) {
         return false;
     }
 
     if (memcmp(hash, creds->hash, MOD_SANCTION_HASH_SIZE) != 0) {
-        LOGGER_WARNING(moderation->log, "Invalid credentials hash");
-        return false;
+        /* Some older/other clients might not sort the signatures.
+         * Try calculating the hash without sorting.
+         */
+        if (!sanctions_list_make_hash(sanctions, creds->version, num_sanctions, false, hash)) {
+            return false;
+        }
+
+        if (memcmp(hash, creds->hash, MOD_SANCTION_HASH_SIZE) != 0) {
+            LOGGER_WARNING(moderation->log, "Invalid credentials hash");
+            return false;
+        }
     }
 
     if (creds->checksum != sanctions_creds_get_checksum(creds)) {
@@ -540,7 +585,7 @@ static bool sanctions_creds_validate(const Moderation *moderation, const Mod_San
         return false;
     }
 
-    if (moderation->shared_state_version > 0) {
+    if (moderation->shared_state_version > 0 && sanctions_list_signed_by_mods(moderation)) {
         if ((creds->version < moderation->sanctions_creds.version)
                 && !(creds->version == 0 && moderation->sanctions_creds.version == UINT32_MAX)) {
             LOGGER_WARNING(moderation->log, "Invalid version");
@@ -554,6 +599,17 @@ static bool sanctions_creds_validate(const Moderation *moderation, const Mod_San
     }
 
     return true;
+}
+
+bool sanctions_list_signed_by_mods(const Moderation *moderation)
+{
+    for (uint16_t i = 0; i < moderation->num_sanctions; ++i) {
+        if (!mod_list_verify_sig_pk(moderation, moderation->sanctions[i].setter_public_sig_key)) {
+            return false;
+        }
+    }
+
+    return mod_list_verify_sig_pk(moderation, moderation->sanctions_creds.sig_pk);
 }
 
 bool sanctions_list_check_integrity(const Moderation *moderation, const Mod_Sanction_Creds *creds,
@@ -593,6 +649,8 @@ static bool sanctions_apply_new(Moderation *moderation, Mod_Sanction *new_sancti
 
         moderation->sanctions_creds = *new_creds;
     }
+
+    qsort(new_sanctions, num_sanctions, sizeof(Mod_Sanction), compare_sanctions);
 
     sanctions_list_cleanup(moderation);
     moderation->sanctions = new_sanctions;
@@ -808,7 +866,8 @@ bool sanctions_list_make_entry(Moderation *moderation, const uint8_t *public_key
 
     memcpy(sanction->setter_public_sig_key, moderation->self_public_sig_key, SIG_PUBLIC_KEY_SIZE);
 
-    sanction->time_set = (uint64_t)time(nullptr);
+    /* Use a stable non-zero value to ensure deterministic signatures and hashes. */
+    sanction->time_set = 1;
     sanction->type = type;
 
     if (!sanctions_list_sign_entry(moderation, sanction)) {

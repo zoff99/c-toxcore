@@ -41,7 +41,7 @@
 #define MAX_GC_PACKET_SIZE (500 * 100) // (MAX_GC_PACKET_CHUNK_SIZE * 100)
 
 /* Max number of messages to store in the send/recv arrays */
-#define GCC_BUFFER_SIZE 8192
+#define GCC_BUFFER_SIZE 2048
 
 /** Self UDP status. Must correspond to return values from `ipport_self_copy()`. */
 typedef enum Self_UDP_Status {
@@ -101,6 +101,7 @@ typedef struct GC_Connection {
     uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
 
     int         tcp_connection_num;
+    int32_t     friend_number; /* the friend that invited this peer or that we invited, or -1 */
     uint64_t    last_sent_tcp_relays_time;  /* the last time we attempted to send this peer our tcp relays */
     uint16_t    tcp_relay_share_index;
     uint64_t    last_received_direct_time;   /* the last time we received a direct UDP packet from this connection */
@@ -136,6 +137,7 @@ typedef struct GC_Connection {
     bool        pending_key_rotation_request;
 
     bool        pending_delete;  /* true if this peer has been marked for deletion */
+    bool        delete_this_iteration;  /* true if this peer should be deleted this do_gc() iteration*/
     GC_Exit_Info exit_info;
 } GC_Connection;
 
@@ -186,6 +188,7 @@ typedef enum GC_Conn_State {
     CS_DISCONNECTED = 0x01,  // Not receiving or sending any packets
     CS_CONNECTING   = 0x02,  // Attempting to establish a connection with peers in the group
     CS_CONNECTED    = 0x03,  // Has successfully received a sync response from a peer in the group
+    CS_LEAVING      = 0x04,  // Has left; only waits for the peers to ack our exit message
 } GC_Conn_State;
 
 /** Group privacy states. */
@@ -324,6 +327,7 @@ typedef struct GC_Chat {
     int         friend_connection_id;  // identifier for group's messenger friend connection
 
     bool        flag_exit;  // true if the group will be deleted after the next do_gc() iteration
+    uint64_t    exit_time;  // when we left the group, in CS_LEAVING
 } GC_Chat;
 
 #ifndef MESSENGER_DEFINED

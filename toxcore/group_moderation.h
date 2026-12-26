@@ -228,6 +228,13 @@ uint16_t sanctions_creds_unpack(Mod_Sanction_Creds *creds, const uint8_t *data);
 non_null()
 bool sanctions_list_make_creds(Moderation *moderation);
 
+/** @brief Check that the founder and moderators set and signed our whole sanctions list.
+ *
+ * The list no longer counts when one of its signers loses that role.
+ */
+non_null()
+bool sanctions_list_signed_by_mods(const Moderation *moderation);
+
 /** @brief Validates all sanctions list entries as well as the list itself.
  *
  * Returns true if all entries are valid.

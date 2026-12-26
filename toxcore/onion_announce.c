@@ -431,6 +431,10 @@ static int handle_announce_request_common(
     uint8_t response_packet_id, uint16_t plain_size, bool want_node_count, uint16_t max_extra_size,
     pack_extra_data_cb *pack_extra_data_callback)
 {
+    if (max_extra_size > ONION_RESPONSE_MAX_DATA_SIZE) {
+        return 1;
+    }
+
     const uint8_t *packet_public_key = packet + 1 + CRYPTO_NONCE_SIZE;
     const uint8_t *shared_key = shared_key_cache_lookup(onion_a->shared_keys_recv, packet_public_key);
 
@@ -453,10 +457,19 @@ static int handle_announce_request_common(
         return 1;
     }
 
-    const uint16_t ping_id_data_len = CRYPTO_PUBLIC_KEY_SIZE + sizeof(*source);
-    uint8_t ping_id_data[CRYPTO_PUBLIC_KEY_SIZE + sizeof(*source)];
+    const uint16_t ping_id_data_len = CRYPTO_PUBLIC_KEY_SIZE + SIZE_IPPORT;
+    uint8_t ping_id_data[CRYPTO_PUBLIC_KEY_SIZE + SIZE_IPPORT];
     memcpy(ping_id_data, packet_public_key, CRYPTO_PUBLIC_KEY_SIZE);
-    memcpy(ping_id_data + CRYPTO_PUBLIC_KEY_SIZE, source, sizeof(*source));
+    const int packed_len = pack_ip_port(onion_a->log, &ping_id_data[CRYPTO_PUBLIC_KEY_SIZE], SIZE_IPPORT, source);
+
+    if (packed_len < 0) {
+        LOGGER_ERROR(onion_a->log, "failed to pack IP/Port");
+        free(plain);
+        return 1;
+    }
+
+    assert(packed_len <= SIZE_IPPORT);
+    memset(&ping_id_data[CRYPTO_PUBLIC_KEY_SIZE + packed_len], 0, SIZE_IPPORT - packed_len);
 
     const uint8_t *data_public_key = plain + ONION_PING_ID_SIZE + CRYPTO_PUBLIC_KEY_SIZE;
 
@@ -503,7 +516,7 @@ static int handle_announce_request_common(
         nodes_length = pack_nodes(onion_a->log, response + nodes_offset, sizeof(nodes_list), nodes_list,
                                   (uint16_t)num_nodes);
 
-        if (nodes_length <= 0) {
+        if (nodes_length <= 0 || (size_t)nodes_length > num_nodes * PACKED_NODE_SIZE_IP6) {
             LOGGER_WARNING(onion_a->log, "Failed to pack nodes");
             free(response);
             free(plain);
@@ -523,7 +536,7 @@ static int handle_announce_request_common(
                                    plain + ONION_MINIMAL_SIZE, length - ANNOUNCE_REQUEST_MIN_SIZE_RECV,
                                    response, response_size, offset);
 
-    if (extra_size == -1) {
+    if (extra_size < 0 || extra_size > max_extra_size) {
         free(response);
         free(plain);
         return 1;

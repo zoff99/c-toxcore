@@ -62,6 +62,10 @@ uint16_t gcc_get_array_index(uint64_t message_id);
 non_null()
 bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id);
 
+/** @brief Return true if the peer acked all our lossless packets. */
+non_null()
+bool gcc_all_acked(const GC_Connection *gconn);
+
 /** @brief Sets the send_message_id and send_array_start for `gconn` to `id`.
  *
  * This should only be used to initialize a new lossless connection or session.

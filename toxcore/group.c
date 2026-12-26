@@ -952,11 +952,6 @@ static bool delpeer(Group_Chats *g_c, uint32_t groupnumber, int peer_index, void
     return true;
 }
 
-static int cmp_u64(uint64_t a, uint64_t b)
-{
-    return (a > b ? 1 : 0) - (a < b ? 1 : 0);
-}
-
 /** Order peers with friends first and with more recently active earlier */
 non_null()
 static int cmp_frozen(const void *a, const void *b)
@@ -968,7 +963,7 @@ static int cmp_frozen(const void *a, const void *b)
         return pa->is_friend ? -1 : 1;
     }
 
-    return cmp_u64(pb->last_active, pa->last_active);
+    return cmp_uint(pb->last_active, pa->last_active);
 }
 
 /** @brief Delete frozen peers as necessary to ensure at most `g->maxfrozen` remain.
@@ -2126,14 +2121,20 @@ static void handle_friend_invite_packet(Messenger *m, uint32_t friendnumber, con
                 return;
             }
 
-            const int groupnumber = get_group_num(g_c, data[1 + sizeof(uint16_t)], data + 1 + sizeof(uint16_t) + 1);
+            const uint8_t type = data[1 + sizeof(uint16_t)];
+
+            if (type != GROUPCHAT_TYPE_TEXT && type != GROUPCHAT_TYPE_AV) {
+                return;
+            }
+
+            const int groupnumber = get_group_num(g_c, type, data + 1 + sizeof(uint16_t) + 1);
 
             const uint8_t *invite_data = data + 1;
             const uint16_t invite_length = length - 1;
 
             if (groupnumber == -1) {
                 if (g_c->invite_callback != nullptr) {
-                    g_c->invite_callback(m, friendnumber, invite_data[sizeof(uint16_t)], invite_data, invite_length, userdata);
+                    g_c->invite_callback(m, friendnumber, type, invite_data, invite_length, userdata);
                 }
 
                 return;
@@ -2757,7 +2758,10 @@ int group_action_send(const Group_Chats *g_c, uint32_t groupnumber, const uint8_
  */
 int send_group_lossy_packet(const Group_Chats *g_c, uint32_t groupnumber, const uint8_t *data, uint16_t length)
 {
-    // TODO(irungentoo): length check here?
+    if (1 + sizeof(uint16_t) + sizeof(uint16_t) * 2 + length > MAX_CRYPTO_DATA_SIZE) {
+        return -1;
+    }
+
     Group_c *g = get_group_c(g_c, groupnumber);
 
     if (g == nullptr) {

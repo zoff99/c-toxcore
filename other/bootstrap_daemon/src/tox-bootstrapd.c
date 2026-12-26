@@ -385,6 +385,7 @@ int main(int argc, char *argv[])
 
     if (!onion) {
         log_write(LOG_LEVEL_ERROR, "Couldn't initialize Tox Onion. Exiting.\n");
+        kill_gca(group_announce);
         kill_announcements(announce);
         kill_forwarding(forwarding);
         kill_dht(dht);
@@ -580,6 +581,8 @@ int main(int argc, char *argv[])
             lan_discovery_send(dht_get_net(dht), broadcast, dht_get_self_public_key(dht), net_htons_port);
             last_LANdiscovery = mono_time_get(mono_time);
         }
+
+        do_gca(mono_time, group_announce);
 
         if (enable_tcp_relay) {
             do_TCP_server(tcp_server, mono_time);

@@ -3065,8 +3065,8 @@ static bool self_announce_group(const Messenger *m, GC_Chat *chat, Onion_Friend 
     memcpy(announce.base_announce.peer_public_key, chat->self_public_key, ENC_PUBLIC_KEY_SIZE);
     memcpy(announce.chat_public_key, get_chat_id(chat->chat_public_key), ENC_PUBLIC_KEY_SIZE);
 
-    uint8_t gc_data[GCA_MAX_DATA_LENGTH];
-    const int length = gca_pack_public_announce(m->log, gc_data, GCA_MAX_DATA_LENGTH, &announce);
+    uint8_t gc_data[GCA_PUBLIC_ANNOUNCE_MAX_SIZE];
+    const int length = gca_pack_public_announce(m->log, gc_data, sizeof(gc_data), &announce);
 
     if (length <= 0) {
         onion_friend_set_gc_data(onion_friend, nullptr, 0);
@@ -3307,8 +3307,8 @@ void do_messenger(Messenger *m, void *userdata)
 
             if (msgfptr != nullptr) {
                 char id_str[IDSTRING_LEN];
-                LOGGER_TRACE(m->log, "F[%2u:%2u] <%s> %s",
-                             dht2m[friend_idx], friend_idx, msgfptr->name,
+                LOGGER_TRACE(m->log, "F[%2u:%2u] <%.*s> %s",
+                             dht2m[friend_idx], friend_idx, msgfptr->name_length, msgfptr->name,
                              id_to_string(msgfptr->real_pk, id_str, sizeof(id_str)));
             } else {
                 char id_str[IDSTRING_LEN];

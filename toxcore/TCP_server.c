@@ -626,6 +626,11 @@ non_null()
 static int handle_onion_recv_1(void *object, const IP_Port *dest, const uint8_t *data, uint16_t length)
 {
     TCP_Server *tcp_server = (TCP_Server *)object;
+
+    if (1 + length + CRYPTO_MAC_SIZE > MAX_PACKET_SIZE) {
+        return 1;
+    }
+
     uint32_t index;
 
     if (!ip_port_to_con_id(tcp_server, dest, &index)) {
@@ -650,6 +655,10 @@ static bool handle_forward_reply_tcp(void *object, const uint8_t *sendback_data,
                                      const uint8_t *data, uint16_t length)
 {
     TCP_Server *tcp_server = (TCP_Server *)object;
+
+    if (1 + length + CRYPTO_MAC_SIZE > MAX_PACKET_SIZE) {
+        return false;
+    }
 
     if (sendback_data_len != 1 + sizeof(uint32_t) + sizeof(uint64_t)) {
         return false;
@@ -1069,7 +1078,7 @@ TCP_Server *new_TCP_server(const Logger *logger, const Random *rng, const Networ
     memcpy(temp->secret_key, secret_key, CRYPTO_SECRET_KEY_SIZE);
     crypto_derive_public_key(temp->public_key, temp->secret_key);
 
-    bs_list_init(&temp->accepted_key_list, CRYPTO_PUBLIC_KEY_SIZE, 8);
+    bs_list_init(&temp->accepted_key_list, CRYPTO_PUBLIC_KEY_SIZE, 8, memcmp);
 
     return temp;
 }

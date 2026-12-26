@@ -18,7 +18,7 @@
 typedef struct Ping Ping;
 
 non_null()
-Ping *ping_new(const Mono_Time *mono_time, const Random *rng, DHT *dht);
+Ping *ping_new(const Mono_Time *mono_time, const Logger *log, const Random *rng, DHT *dht);
 
 nullable(1)
 void ping_kill(Ping *ping);

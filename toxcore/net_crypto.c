@@ -188,6 +188,10 @@ struct Net_Crypto {
 
     BS_List ip_port_list;
 
+    /* Rate limiter for cookie requests */
+    uint64_t cookie_request_last_time;
+    uint32_t cookie_request_tokens;
+
     /* [ADDED] Cached overall health of the crypto layer, updated in do_net_crypto(). */
     Net_Crypto_Health overall_health;
 
@@ -240,6 +244,11 @@ static bool crypt_connection_id_is_valid(const Net_Crypto *c, int crypt_connecti
 #define COOKIE_REQUEST_PLAIN_LENGTH (uint16_t)(COOKIE_DATA_LENGTH + sizeof(uint64_t))
 #define COOKIE_REQUEST_LENGTH (uint16_t)(1 + CRYPTO_PUBLIC_KEY_SIZE + CRYPTO_NONCE_SIZE + COOKIE_REQUEST_PLAIN_LENGTH + CRYPTO_MAC_SIZE)
 #define COOKIE_RESPONSE_LENGTH (uint16_t)(1 + CRYPTO_NONCE_SIZE + COOKIE_LENGTH + sizeof(uint64_t) + CRYPTO_MAC_SIZE)
+
+/** Maximum number of tokens in the bucket for cookie request rate limiting. */
+#define COOKIE_REQUEST_MAX_TOKENS 10
+/** Interval in milliseconds to generate one token for cookie request rate limiting. */
+#define COOKIE_REQUEST_TOKEN_INTERVAL 100
 
 /** @brief Create a cookie request packet and put it in packet.
  *
@@ -388,6 +397,11 @@ static int handle_cookie_request(const Net_Crypto *c, uint8_t *request_plain, ui
         return -1;
     }
 
+    // Drop our own cookie request, sent back to us.
+    if (pk_equal(request_plain, c->self_public_key)) {
+        return -1;
+    }
+
     return 0;
 }
 
@@ -396,7 +410,32 @@ non_null(1, 2, 3) nullable(5)
 static int udp_handle_cookie_request(void *object, const IP_Port *source, const uint8_t *packet, uint16_t length,
                                      void *userdata)
 {
-    const Net_Crypto *c = (const Net_Crypto *)object;
+    Net_Crypto *c = (Net_Crypto *)object;
+
+    const uint64_t current_time = current_time_monotonic(c->mono_time);
+
+    // Add 1 token every 100ms
+    const uint64_t new_tokens = (current_time - c->cookie_request_last_time) / COOKIE_REQUEST_TOKEN_INTERVAL;
+
+    if (new_tokens > 0) {
+        if (new_tokens >= COOKIE_REQUEST_MAX_TOKENS - c->cookie_request_tokens) {
+            c->cookie_request_tokens = COOKIE_REQUEST_MAX_TOKENS;
+            // Full bucket, reset time anchor to now so we stop accumulating until consumed
+            c->cookie_request_last_time = current_time;
+        } else {
+            c->cookie_request_tokens += (uint32_t)new_tokens;
+            // Advance time anchor by the exact time consumed to generate these tokens
+            // to preserve the remainder (precision)
+            c->cookie_request_last_time += new_tokens * COOKIE_REQUEST_TOKEN_INTERVAL;
+        }
+    }
+
+    if (c->cookie_request_tokens == 0) {
+        return 0;
+    }
+
+    --c->cookie_request_tokens;
+
     uint8_t request_plain[COOKIE_REQUEST_PLAIN_LENGTH];
     uint8_t shared_key[CRYPTO_SHARED_KEY_SIZE];
     uint8_t dht_public_key[CRYPTO_PUBLIC_KEY_SIZE];
@@ -1491,6 +1530,13 @@ static int create_send_handshake(Net_Crypto *c, int crypt_connection_id, const u
     const Crypto_Connection *conn = get_crypto_connection(c, crypt_connection_id);
 
     if (conn == nullptr) {
+        return -1;
+    }
+
+    // Peers never send us our own cookies.
+    uint8_t cookie_plain[COOKIE_DATA_LENGTH];
+
+    if (open_cookie(c->mono_time, cookie_plain, cookie, c->secret_symmetric_key) == 0) {
         return -1;
     }
 
@@ -3529,7 +3575,10 @@ Net_Crypto *new_net_crypto(const Logger *log, const Random *rng, const Network *
     networking_registerhandler(dht_get_net(dht), NET_PACKET_CRYPTO_HS, &udp_handle_packet, temp);
     networking_registerhandler(dht_get_net(dht), NET_PACKET_CRYPTO_DATA, &udp_handle_packet, temp);
 
-    bs_list_init(&temp->ip_port_list, sizeof(IP_Port), 8);
+    bs_list_init(&temp->ip_port_list, sizeof(IP_Port), 8, ipport_cmp_handler);
+
+    temp->cookie_request_tokens = COOKIE_REQUEST_MAX_TOKENS;
+    temp->cookie_request_last_time = current_time_monotonic(mono_time);
 
     return temp;
 }
