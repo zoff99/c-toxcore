@@ -1,0 +1,193 @@
+# syntax=docker/dockerfile:1
+#
+# Fil-C (https://fil-c.org) build environment for c-toxcore.
+#
+# Fil-C is a memory safe C/C++ compiler. Everything that gets linked into a
+# program must be compiled with it, so this image holds the Fil-C compiler
+# (with its own musl libc, already compiled with Fil-C) and all libraries that
+# toxcore and toxav need, compiled with Fil-C and without any assembly code:
+#
+#   /opt/filc         the Fil-C compiler:  /opt/filc/build/bin/clang
+#   /opt/filc_deps    libsodium, opus, libvpx, x264, libavcodec, libavutil
+#   /opt/googletest   googletest sources (compiled together with toxcore)
+#
+# used by: run_docker_filc.sh
+#
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && \
+        apt-get -y --force-yes install \
+        ca-certificates \
+        rsync \
+        nano \
+        coreutils \
+        cmake \
+        git \
+        make \
+        ninja-build \
+        pkg-config \
+        patchelf \
+        xz-utils \
+        autoconf \
+        automake \
+        libtool \
+        linux-libc-dev \
+        file \
+        net-tools \
+        curl \
+        wget \
+        vim \
+        iproute2
+RUN apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
+
+# ---------------------------------------------------------------------------
+# versions
+# ---------------------------------------------------------------------------
+ENV FILC_VERSION=0.687
+ENV FILC_SHA256=aab538401f78a47ab261ee79afed8c6b99e1d4848e263ae159a75b03c1288da1
+ENV LIBSODIUM_COMMIT=35770039a37d1d96b03e3afe05c757973eb12063
+ENV OPUS_TAG=v1.5.2
+ENV LIBVPX_TAG=v1.15.2
+ENV X264_COMMIT=c24e06c2e184345ceb33eb20a15d1024d9fd3497
+ENV FFMPEG_TAG=n6.1.2
+ENV GTEST_TAG=v1.14.0
+
+ENV FILC_HOME=/opt/filc
+ENV FILC_DEPS=/opt/filc_deps
+ENV FILC_CC=/opt/filc/build/bin/clang
+ENV FILC_CXX=/opt/filc/build/bin/clang++
+
+# ---------------------------------------------------------------------------
+# Fil-C compiler (x86_64 binary release, musl based, needs glibc >= 2.34 on
+# the host side, which ubuntu 22.04 has)
+# ---------------------------------------------------------------------------
+RUN mkdir -p /opt/filc && cd /tmp && \
+    curl -fL -o filc.tar.xz \
+      "https://github.com/pizlonator/fil-c/releases/download/v${FILC_VERSION}/filc-${FILC_VERSION}-linux-x86_64.tar.xz" && \
+    echo "${FILC_SHA256}  filc.tar.xz" | sha256sum -c - && \
+    tar -xf filc.tar.xz -C /opt/filc --strip-components=1 && \
+    rm -f filc.tar.xz && \
+    cd /opt/filc && ./setup.sh
+
+# smoke test: the compiler works, and an out of bounds write gets caught
+RUN cd /tmp && \
+    printf '#include <stdlib.h>\nint main(int c,char**v){char*p=malloc(16);p[c>1?16:0]=1;return 0;}\n' > filc_t.c && \
+    "$FILC_CC" -O2 -g -o filc_t filc_t.c && \
+    ./filc_t && \
+    if ./filc_t x 2>/tmp/filc_t.log ; then echo "Fil-C did not catch the overflow" ; exit 1 ; fi && \
+    grep -q 'filc panic' /tmp/filc_t.log && \
+    rm -f filc_t filc_t.c filc_t.log
+
+# ---------------------------------------------------------------------------
+# libsodium (no assembly)
+# ---------------------------------------------------------------------------
+RUN mkdir -p /opt/filc_src/libsodium && cd /opt/filc_src/libsodium && \
+    git init -q . && \
+    git fetch -q --depth 1 https://github.com/jedisct1/libsodium "$LIBSODIUM_COMMIT" && \
+    git checkout -q FETCH_HEAD && \
+    CC="$FILC_CC" CFLAGS="-O2 -g" ./configure --prefix="$FILC_DEPS" \
+      --disable-shared --enable-static --disable-asm > /dev/null && \
+    make -j"$(nproc)" > /dev/null && \
+    make install > /dev/null && \
+    rm -Rf /opt/filc_src/libsodium
+
+# ---------------------------------------------------------------------------
+# opus (no intrinsics)
+# ---------------------------------------------------------------------------
+RUN cd /opt/filc_src && \
+    git clone -q --depth 1 -b "$OPUS_TAG" https://github.com/xiph/opus && \
+    cd opus && \
+    cmake -S . -B _b -GNinja \
+      -DCMAKE_C_COMPILER="$FILC_CC" \
+      -DCMAKE_C_FLAGS="-O2 -g" \
+      -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+      -DOPUS_DISABLE_INTRINSICS=ON \
+      -DBUILD_SHARED_LIBS=OFF \
+      -DCMAKE_INSTALL_PREFIX="$FILC_DEPS" > /dev/null && \
+    cmake --build _b -j"$(nproc)" > /dev/null && \
+    cmake --install _b > /dev/null && \
+    rm -Rf /opt/filc_src/opus
+
+# ---------------------------------------------------------------------------
+# libvpx (generic C target, no assembly)
+#
+# patch: vpx_memalign() keeps the address that malloc() returned as an integer
+# in front of the aligned block. Fil-C can not turn an integer that was stored
+# in memory back into a pointer that may be used, so vpx_free() panics. Store
+# it as a pointer instead. Same size, same place.
+# ---------------------------------------------------------------------------
+RUN cd /opt/filc_src && \
+    git clone -q --depth 1 -b "$LIBVPX_TAG" https://github.com/webmproject/libvpx && \
+    cd libvpx && \
+    sed -i -e 's|  \*malloc_addr_location = (size_t)malloc_addr;|  *(void **)malloc_addr_location = (void *)malloc_addr;|' \
+           -e 's|  return (void \*)(\*malloc_addr_location);|  return *(void **)malloc_addr_location;|' \
+           vpx_mem/vpx_mem.c && \
+    grep -q '\*(void \*\*)malloc_addr_location = (void \*)malloc_addr;' vpx_mem/vpx_mem.c && \
+    grep -q 'return \*(void \*\*)malloc_addr_location;' vpx_mem/vpx_mem.c && \
+    mkdir _b && cd _b && \
+    CC="$FILC_CC" CXX="$FILC_CXX" LD="$FILC_CC" ../configure --prefix="$FILC_DEPS" \
+      --target=generic-gnu \
+      --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+      --enable-static --disable-shared > /dev/null && \
+    make -j"$(nproc)" > /dev/null && \
+    make install > /dev/null && \
+    rm -Rf /opt/filc_src/libvpx
+
+# ---------------------------------------------------------------------------
+# x264 (no assembly)
+#
+# patch 1: PREALLOC_END() builds pointers by adding the base address to an
+# offset as integers. Fil-C needs the pointer to be made from the base
+# pointer, or it has no object to check against and panics.
+# patch 2: HAVE_THP makes x264 ask for 2 MB aligned memory (transparent huge
+# pages). Fil-C allows alignments up to 256 KB only.
+# ---------------------------------------------------------------------------
+RUN mkdir -p /opt/filc_src/x264 && cd /opt/filc_src/x264 && \
+    git init -q . && \
+    git fetch -q --depth 1 https://github.com/mirror/x264 "$X264_COMMIT" && \
+    git checkout -q FETCH_HEAD && \
+    sed -i -e 's|\*preallocs\[prealloc_idx\] = (uint8_t\*)((intptr_t)(\*preallocs\[prealloc_idx\]) + (intptr_t)ptr);|*preallocs[prealloc_idx] = (uint8_t*)(ptr) + (intptr_t)(*preallocs[prealloc_idx]);|' \
+           common/base.h && \
+    grep -q 'preallocs\[prealloc_idx\] = (uint8_t\*)(ptr) + (intptr_t)' common/base.h && \
+    CC="$FILC_CC" ./configure --prefix="$FILC_DEPS" \
+      --enable-static --disable-asm --disable-cli --disable-opencl > /dev/null && \
+    sed -i -e 's|#define HAVE_THP 1|#define HAVE_THP 0|' config.h && \
+    grep -q '#define HAVE_THP 0' config.h && \
+    make -j"$(nproc)" > /dev/null && \
+    make install > /dev/null && \
+    rm -Rf /opt/filc_src/x264
+
+# ---------------------------------------------------------------------------
+# ffmpeg: only libavcodec (H.264 decoder) and libavutil, no assembly
+# ---------------------------------------------------------------------------
+RUN cd /opt/filc_src && \
+    git clone -q --depth 1 -b "$FFMPEG_TAG" https://github.com/FFmpeg/FFmpeg ffmpeg && \
+    cd ffmpeg && \
+    ./configure --prefix="$FILC_DEPS" --cc="$FILC_CC" \
+      --extra-cflags="-O2 -g" \
+      --disable-asm --disable-inline-asm --disable-x86asm \
+      --enable-static --disable-shared \
+      --disable-programs --disable-doc \
+      --disable-everything \
+      --enable-decoder=h264 --enable-parser=h264 \
+      --disable-avdevice --disable-avformat --disable-swresample \
+      --disable-swscale --disable-avfilter \
+      --disable-network --disable-autodetect > /dev/null && \
+    make -j"$(nproc)" > /dev/null && \
+    make install > /dev/null && \
+    rm -Rf /opt/filc_src/ffmpeg
+
+# ---------------------------------------------------------------------------
+# googletest: sources only. toxcore's cmake compiles them (with Fil-C) when it
+# finds them in third_party/googletest, where run_docker_filc.sh links them.
+# ---------------------------------------------------------------------------
+RUN git clone -q --depth 1 -b "$GTEST_TAG" https://github.com/google/googletest /opt/googletest && \
+    rm -Rf /opt/googletest/.git
+
+# all libraries must be there now
+RUN PKG_CONFIG_PATH="$FILC_DEPS/lib/pkgconfig" \
+    pkg-config --print-errors --exists libsodium opus vpx x264 libavcodec libavutil && \
+    ls -al "$FILC_DEPS/lib/"
