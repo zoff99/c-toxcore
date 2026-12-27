@@ -50994,7 +50994,10 @@ char *net_new_strerror(int error)
     return str;
 }
 #else
-#ifdef _GNU_SOURCE
+/* Only glibc and bionic have the GNU strerror_r() that returns a string, and
+ * only with _GNU_SOURCE. Other libcs, like musl, always have the POSIX one.
+ */
+#if defined(_GNU_SOURCE) && (defined(__GLIBC__) || defined(__BIONIC__))
 non_null()
 static const char *net_strerror_r(int error, char *tmp, size_t tmp_size)
 {
