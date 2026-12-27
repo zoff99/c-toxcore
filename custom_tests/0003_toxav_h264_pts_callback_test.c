@@ -1325,7 +1325,7 @@ int main(void)
 
     TOXAV_ERR_CALL_CONTROL call_ctrl_error;
     bool ret = toxav_call_control(toxav1, 0, TOXAV_CALL_CONTROL_CANCEL, &call_ctrl_error);
-    dbg(9, "[%d]:toxav_call_control:err=%d err=%d\n", (int)ret, (int)call_ctrl_error);
+    dbg(9, "toxav_call_control:ret=%d err=%d\n", (int)ret, (int)call_ctrl_error);
 
     dbg(9, "[%d]:sleep ...\n", 0);
     usleep(10 * 1000 * 1000);
