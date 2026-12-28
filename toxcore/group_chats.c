@@ -2244,6 +2244,12 @@ static bool send_gc_invite_response(const GC_Chat *chat, GC_Connection *gconn)
 non_null()
 static int handle_gc_invite_response(GC_Chat *chat, GC_Connection *gconn)
 {
+    // Another peer accepted us first, and syncs us. We only exchange peer info with this one.
+    if (gc_sync_request_limited(chat)) {
+        gconn->needs_peer_exchange = !gconn->confirmed;
+        return 0;
+    }
+
     const uint16_t flags = GF_PEERS | GF_TOPIC | GF_STATE;
 
     if (!send_gc_sync_request(chat, gconn, flags)) {
@@ -7288,6 +7294,14 @@ static void do_peer_connections(const GC_Session *c, GC_Chat *chat, void *userda
         }
 
         gcc_resend_packets(chat, gconn);
+
+        if (gconn->needs_peer_exchange && chat->connection_state == CS_CONNECTED) {
+            gconn->needs_peer_exchange = false;
+
+            if (!gconn->confirmed && !send_gc_peer_exchange(chat, gconn)) {
+                LOGGER_WARNING(chat->log, "Failed to send peer exchange to a peer that accepted us");
+            }
+        }
 
         if (gconn->tcp_relays_count > 0 &&
                 mono_time_is_timeout(chat->mono_time, gconn->last_sent_tcp_relays_time, GC_TCP_RELAY_SEND_INTERVAL)) {
