@@ -396,6 +396,14 @@ non_null(1, 3) nullable(4)
 bool crypto_connection_status(
     const Net_Crypto *c, int crypt_connection_id, bool *direct_connected, uint32_t *online_tcp_relays);
 
+/** @brief Return the IP_Port that should be used to send packets to the other peer.
+ *
+ * @retval IP_Port with family 0 on failure.
+ * @return IP_Port on success.
+ */
+non_null()
+IP_Port crypto_connection_ip_port(const Net_Crypto *c, int crypt_connection_id);
+
 /** @brief Generate our public and private keys.
  * Only call this function the first time the program starts.
  */
