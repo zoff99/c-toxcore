@@ -1533,12 +1533,15 @@ static int create_send_handshake(Net_Crypto *c, int crypt_connection_id, const u
         return -1;
     }
 
-    // Peers never send us our own cookies.
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    // Peers never send us our own cookies. Fuzzing builds have no MAC, so
+    // every cookie would open there.
     uint8_t cookie_plain[COOKIE_DATA_LENGTH];
 
     if (open_cookie(c->mono_time, cookie_plain, cookie, c->secret_symmetric_key) == 0) {
         return -1;
     }
+#endif /* FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION */
 
     uint8_t handshake_packet[HANDSHAKE_PACKET_LENGTH];
 
