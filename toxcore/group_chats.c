@@ -1051,6 +1051,15 @@ static bool peer_is_moderator(const GC_Chat *chat, uint32_t peer_number)
     return mod_list_verify_sig_pk(&chat->moderation, get_sig_pk(gconn->addr.public_key));
 }
 
+/** Returns true if an observer set the topic, as far as we know. */
+non_null()
+static bool topic_is_by_observer(const GC_Chat *chat)
+{
+    const int peer_number = get_peer_number_of_sig_pk(chat, chat->topic_info.public_sig_key);
+
+    return peer_number >= 0 && peer_is_observer(chat, peer_number);
+}
+
 /** @brief Iterates through the peerlist and updates group roles according to the
  * current group state.
  *
@@ -1115,6 +1124,12 @@ static void update_gc_peer_roles(GC_Chat *chat)
 
     if (conflicts && !self_gc_is_founder(chat)) {
         set_gc_shared_state_version(chat, 0);  // need a new shared state
+    }
+
+    // New peers don't accept the topic of an observer.
+    if (self_gc_is_founder(chat) && topic_is_by_observer(chat)
+            && gc_set_topic(chat, chat->topic_info.topic, chat->topic_info.length) != 0) {
+        LOGGER_WARNING(chat->log, "Failed to sign the topic of an observer");
     }
 }
 
@@ -2598,6 +2613,21 @@ static void gc_state_sync_answered(GC_Connection *gconn)
     gconn->roles_checksum_requested = false;
 }
 
+/** @brief Checks whether our topic still counts.
+ *
+ * It doesn't if whoever set it can't do that any more, or if the founder locked and unlocked the topic
+ * since then.
+ */
+non_null()
+static bool own_topic_counts(const GC_Chat *chat)
+{
+    if (group_topic_lock_enabled(chat)) {
+        return mod_list_verify_sig_pk(&chat->moderation, chat->topic_info.public_sig_key);
+    }
+
+    return chat->topic_info.version == chat->shared_state.topic_lock && !topic_is_by_observer(chat);
+}
+
 /** @brief Compares the supplied values with our own state and returns the appropriate
  * sync flags for a sync request.
  */
@@ -2631,13 +2661,21 @@ static uint16_t gc_make_sync_flags(const GC_Chat *chat, const GC_Connection *gco
         }
     }
 
+    const bool is_other = topic_version != chat->topic_info.version || topic_checksum != chat->topic_info.checksum;
+
     if (group_topic_lock_enabled(chat)) {
-        if (topic_version > chat->topic_info.version ||
-                (topic_version == chat->topic_info.version && topic_checksum > chat->topic_info.checksum)) {
+        const bool is_newer = topic_version > chat->topic_info.version ||
+                              (topic_version == chat->topic_info.version && topic_checksum > chat->topic_info.checksum);
+
+        if (is_newer || (is_other && !own_topic_counts(chat))) {
             sync_flags |= GF_TOPIC;
         }
-    } else if (topic_checksum > chat->topic_info.checksum) {
-        sync_flags |= GF_TOPIC;
+    } else {
+        const bool theirs_counts = topic_version == chat->shared_state.topic_lock;
+
+        if ((is_other && theirs_counts && !own_topic_counts(chat)) || topic_checksum > chat->topic_info.checksum) {
+            sync_flags |= GF_TOPIC;
+        }
     }
 
     return sync_flags;
@@ -4270,10 +4308,18 @@ static bool handle_gc_topic_validate(const GC_Chat *chat, const GC_Peer *peer, c
             return false;
         }
 
-        if (topic_info->version < chat->topic_info.version) {
+        if (topic_info->version < chat->topic_info.version && own_topic_counts(chat)) {
             return false;
         }
     } else {
+        // When we join, we get the first topic from a peer that we don't know yet.
+        const bool joining = chat->connection_state != CS_CONNECTED;
+
+        if (!joining && !peer->gconn.confirmed) {
+            LOGGER_DEBUG(chat->log, "Ignoring topic from an unconfirmed peer");
+            return false;
+        }
+
         uint8_t public_enc_key[ENC_PUBLIC_KEY_SIZE];
 
         if (gc_get_enc_pk_from_sig_pk(chat, public_enc_key, topic_info->public_sig_key)) {
@@ -4281,15 +4327,24 @@ static bool handle_gc_topic_validate(const GC_Chat *chat, const GC_Peer *peer, c
                 LOGGER_DEBUG(chat->log, "Invalid topic signature (sanctioned peer attempted to change topic)");
                 return false;
             }
+        } else if (!joining && peer->role == GR_OBSERVER) {
+            // The setter may have left, but observers could also make a new key.
+            LOGGER_DEBUG(chat->log, "Invalid topic signature (observer sent the topic of an unknown peer)");
+            return false;
         }
 
-        if (topic_info->version == chat->shared_state.topic_lock) {
+        // When we just connected, an old topic is better than none.
+        const bool accept_old = !own_topic_counts(chat)
+                                && !mono_time_is_timeout(chat->mono_time, chat->time_connected, GC_PING_TIMEOUT);
+
+        if (topic_info->version == chat->shared_state.topic_lock || accept_old) {
             // always accept topic on initial connection
             if (!mono_time_is_timeout(chat->mono_time, chat->time_connected, GC_PING_TIMEOUT)) {
                 return true;
             }
 
-            if (chat->topic_prev_checksum == topic_info->checksum &&
+            // If several members change the topic at once, the founder decides.
+            if (peer->role != GR_FOUNDER && own_topic_counts(chat) && chat->topic_prev_checksum == topic_info->checksum &&
                     !mono_time_is_timeout(chat->mono_time, chat->topic_time_set, GC_CONFIRMED_PEER_TIMEOUT)) {
                 LOGGER_DEBUG(chat->log, "Topic reversion (probable sync error)");
                 return false;
@@ -4333,6 +4388,11 @@ static int handle_gc_topic(const GC_Session *c, GC_Chat *chat, const GC_Peer *pe
     }
 
     const uint8_t *signature = data;
+
+    // We get most topics twice, because the founder sends them again.
+    if (memcmp(signature, chat->topic_sig, SIGNATURE_SIZE) == 0) {
+        return 0;
+    }
 
     if (crypto_sign_verify_detached(signature, data + SIGNATURE_SIZE, length - SIGNATURE_SIZE,
                                     topic_info.public_sig_key) == -1) {
