@@ -26562,6 +26562,15 @@ static int handle_send_peers(Group_Chats *g_c, uint32_t groupnumber, const uint8
 
         if (g->status == GROUPCHAT_STATUS_VALID
                 && pk_equal(d, nc_get_self_public_key(g_c->m->net_crypto))) {
+            // Do not take a peer number that another peer already has.
+            const int taken_index = get_peer_index(g, peer_num);
+            const int taken_frozen_index = get_frozen_index(g, peer_num);
+
+            if ((taken_index != -1 && !pk_equal(g->group[taken_index].real_pk, d))
+                    || (taken_frozen_index != -1 && !pk_equal(g->frozen[taken_frozen_index].real_pk, d))) {
+                return -1;
+            }
+
             g->peer_number = peer_num;
             g->status = GROUPCHAT_STATUS_CONNECTED;
 
@@ -27795,6 +27804,15 @@ static State_Load_Status load_conferences_helper(Group_Chats *g_c, const uint8_t
         }
 
         data += consumed;
+
+        // A frozen peer with our own peer number would be thawed in our place
+        // below, and loading the whole savedata would fail.
+        int frozen_index = get_frozen_index(g, g->peer_number);
+
+        while (frozen_index != -1) {
+            delete_frozen(g, frozen_index);
+            frozen_index = get_frozen_index(g, g->peer_number);
+        }
 
         const int peer_index = addpeer(g_c, groupnumber, g->real_pk, dht_get_self_public_key(g_c->m->dht), g->peer_number,
                                        nullptr, true, false);
@@ -46553,12 +46571,15 @@ static int create_send_handshake(Net_Crypto *c, int crypt_connection_id, const u
         return -1;
     }
 
-    // Peers never send us our own cookies.
+#ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
+    // Peers never send us our own cookies. Fuzzing builds have no MAC, so
+    // every cookie would open there.
     uint8_t cookie_plain[COOKIE_DATA_LENGTH];
 
     if (open_cookie(c->mono_time, cookie_plain, cookie, c->secret_symmetric_key) == 0) {
         return -1;
     }
+#endif /* FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION */
 
     uint8_t handshake_packet[HANDSHAKE_PACKET_LENGTH];
 
