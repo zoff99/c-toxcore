@@ -689,13 +689,7 @@ static int add_ip_port_connection(Net_Crypto *c, int crypt_connection_id, const 
     return -1;
 }
 
-/** @brief Return the IP_Port that should be used to send packets to the other peer.
- *
- * @retval IP_Port with family 0 on failure.
- * @return IP_Port on success.
- */
-non_null()
-static IP_Port return_ip_port_connection(const Net_Crypto *c, int crypt_connection_id)
+IP_Port crypto_connection_ip_port(const Net_Crypto *c, int crypt_connection_id)
 {
     const IP_Port empty = {{{0}}};
 
@@ -764,7 +758,7 @@ static int send_packet_to(Net_Crypto *c, int crypt_connection_id, const uint8_t 
 
     bool direct_send_attempt = false;
 
-    IP_Port ip_port = return_ip_port_connection(c, crypt_connection_id);
+    IP_Port ip_port = crypto_connection_ip_port(c, crypt_connection_id);
 
     // TODO(irungentoo): on bad networks, direct connections might not last indefinitely.
     if (!net_family_is_unspec(ip_port.ip.family)) {
@@ -2455,7 +2449,7 @@ void copy_friend_ip_port(Net_Crypto *c, const int crypt_conn_id, char *report_st
     char *p = report_string;
 
     if (direct_connected) {
-        const IP_Port conn_ip_port = return_ip_port_connection(c, crypt_conn_id);
+        const IP_Port conn_ip_port = crypto_connection_ip_port(c, crypt_conn_id);
 
         if (!net_family_is_unspec(conn_ip_port.ip.family)) {
             if (net_family_is_ipv4(conn_ip_port.ip.family)) {
@@ -2559,7 +2553,7 @@ char *copy_all_udp_connections(Net_Crypto *c, char *connections_report_string, u
         }
 
         // HINT: we have an established UDP connection
-        const IP_Port conn_ip_port = return_ip_port_connection(c, i);
+        const IP_Port conn_ip_port = crypto_connection_ip_port(c, i);
         if (!net_family_is_unspec(conn_ip_port.ip.family)) {
             if (net_family_is_ipv4(conn_ip_port.ip.family)) {
                 char ipv4[20];
