@@ -13,6 +13,11 @@
 #                                  tests in unit_test/
 #   ./run_docker_filc.sh custom    the same, and also the tests in
 #                                  custom_tests/ (slow)
+#   ./run_docker_filc.sh heavy [seconds]
+#                                  compile toxcore with Fil-C and run only the
+#                                  heavy tests in filc_heavy/ (fuzz harnesses,
+#                                  damaged packets, call churn). every job
+#                                  runs for [seconds], default 120
 #
 # logs are left in .localrun/artefacts/filc/
 
@@ -32,6 +37,15 @@ fi
 run_custom_tests_=0
 if [ "$1""x" == "customx" ]; then
     run_custom_tests_=1
+fi
+
+run_heavy_tests_=0
+heavy_seconds_=120
+if [ "$1""x" == "heavyx" ]; then
+    run_heavy_tests_=1
+    if [ "$2""x" != "x" ]; then
+        heavy_seconds_="$2"
+    fi
 fi
 
 # docker info
@@ -131,6 +145,16 @@ echo "compiled OK"
 
 result_=0
 
+if [ "$RUN_HEAVY_TESTS""x" == "1x" ]; then
+
+/bin/bash /c-toxcore/.localrun/filc_heavy/run_heavy.sh
+if [ $? -ne 0 ]; then
+    echo "ERR: heavy tests failed (see artefacts/filc/heavy_*.log)"
+    result_=1
+fi
+
+else
+
 echo ""
 echo "#########################"
 echo "  auto tests and gtest unit tests"
@@ -168,6 +192,8 @@ if [ -e unit_test/Makefile ]; then
         echo "ERR: tests in unit_test/ failed (see artefacts/filc/unit_test.log)"
         result_=1
     fi
+fi
+
 fi
 
 if [ "$RUN_CUSTOM_TESTS""x" == "1x" ]; then
@@ -260,5 +286,7 @@ docker run -ti --rm \
   -v $_HOME_/../:/c-toxcore \
   -v $_HOME_/workspace:/workspace \
   -e RUN_CUSTOM_TESTS="$run_custom_tests_" \
+  -e RUN_HEAVY_TESTS="$run_heavy_tests_" \
+  -e HEAVY_SECONDS="$heavy_seconds_" \
   "$system_to_build_for" \
   /bin/sh -c "/bin/bash /script/do_it___external.sh"
