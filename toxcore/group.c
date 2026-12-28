@@ -3722,6 +3722,15 @@ static State_Load_Status load_conferences_helper(Group_Chats *g_c, const uint8_t
 
         data += consumed;
 
+        // A frozen peer with our own peer number would be thawed in our place
+        // below, and loading the whole savedata would fail.
+        int frozen_index = get_frozen_index(g, g->peer_number);
+
+        while (frozen_index != -1) {
+            delete_frozen(g, frozen_index);
+            frozen_index = get_frozen_index(g, g->peer_number);
+        }
+
         const int peer_index = addpeer(g_c, groupnumber, g->real_pk, dht_get_self_public_key(g_c->m->dht), g->peer_number,
                                        nullptr, true, false);
 
