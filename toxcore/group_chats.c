@@ -181,10 +181,12 @@ non_null() static bool saved_peer_is_valid(const GC_SavedPeerInfo *saved_peer);
 static const GC_Chat empty_gc_chat = {nullptr};
 
 non_null()
-static void kill_group_friend_connection(const GC_Session *c, const GC_Chat *chat)
+static void kill_group_friend_connection(const GC_Session *c, GC_Chat *chat)
 {
     if (chat->friend_connection_id != -1) {
         m_kill_group_connection(c->messenger, chat);
+        // The next friend may get this id.
+        chat->friend_connection_id = -1;
     }
 }
 
