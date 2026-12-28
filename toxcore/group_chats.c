@@ -1764,9 +1764,30 @@ non_null() static bool send_gc_handshake_packet(const GC_Chat *chat, GC_Connecti
         uint8_t request_type, uint8_t join_type);
 non_null() static bool send_gc_oob_handshake_request(const GC_Chat *chat, const GC_Connection *gconn);
 
+/** @brief Exchanges peer info with a peer that didn't let us in.
+ *
+ * This happens if we found the peer before one of us was in the group.
+ *
+ * Returns true on success, or if there is nothing to do.
+ */
+non_null()
+static bool send_gc_known_peer_exchange(const GC_Chat *chat, const uint8_t *public_key)
+{
+    GC_Connection *gconn = get_gc_connection(chat, get_peer_number_of_enc_pk(chat, public_key, false));
+
+    if (gconn == nullptr || !gconn->handshaked || gconn->confirmed
+            || gconn->pending_handshake_type != HS_INVITE_REQUEST) {
+        return true;
+    }
+
+    gconn->pending_handshake_type = HS_PEER_INFO_EXCHANGE;
+
+    return send_gc_peer_exchange(chat, gconn);
+}
+
 /** @brief Unpacks a sync announce.
  *
- * If the announced peer is not already in our peer list, we attempt to
+ * If the announced peer is not already confirmed, we attempt to
  * initiate a peer info exchange with them.
  *
  * Return true on success (whether or not the peer was added).
@@ -1802,7 +1823,7 @@ static bool unpack_gc_sync_announce(GC_Chat *chat, const uint8_t *data, const ui
     }
 
     if (new_peer_number == -2) {  // peer already added
-        return true;
+        return send_gc_known_peer_exchange(chat, announce.peer_public_key);
     }
 
     if (new_peer_number > 0) {
@@ -2060,6 +2081,63 @@ static bool sync_response_send_state(GC_Chat *chat, GC_Connection *gconn, uint32
     return true;
 }
 
+/** Returns true if we sent a sync response to this peer less than `GC_PING_TIMEOUT` seconds ago. */
+non_null()
+static bool gc_sync_response_limited(const GC_Chat *chat, const GC_Connection *gconn)
+{
+    return !mono_time_is_timeout(chat->mono_time, gconn->last_sync_response, GC_PING_TIMEOUT);
+}
+
+/** @brief Sends a new peer to all peers that got our peer list shortly before.
+ *
+ * We ignore their sync requests for now.
+ */
+non_null()
+static void send_gc_new_peer(const GC_Chat *chat, uint32_t peer_number)
+{
+    const GC_Connection *new_gconn = get_gc_connection(chat, peer_number);
+
+    if (new_gconn == nullptr) {
+        return;
+    }
+
+    GC_Announce announce = {0};
+
+    if (!create_sync_announce(chat, new_gconn, peer_number, &announce)) {
+        return;
+    }
+
+    uint8_t data[GCA_ANNOUNCE_MAX_SIZE];
+    const int length = gca_pack_announce(chat->log, data, sizeof(data), &announce);
+
+    if (length <= 0) {
+        LOGGER_WARNING(chat->log, "Failed to pack announce: %d", length);
+        return;
+    }
+
+    for (uint32_t i = 1; i < chat->numpeers; ++i) {
+        GC_Connection *gconn = get_gc_connection(chat, i);
+
+        if (i == peer_number || gconn == nullptr || !gconn->handshaked || !gc_sync_response_limited(chat, gconn)) {
+            continue;
+        }
+
+        // Only peers that joined through us need this.
+        if (gconn->pending_handshake_type != HS_INVITE_REQUEST) {
+            continue;
+        }
+
+        // The new peer knows this one from our list.
+        if (gconn->confirmed && new_gconn->last_sync_response > 0) {
+            continue;
+        }
+
+        if (!send_gc_sync_response(chat, gconn, data, (uint16_t)length)) {
+            LOGGER_WARNING(chat->log, "Failed to send new peer to peer %u", i);
+        }
+    }
+}
+
 /** @brief Handles a sync request packet and sends a response containing the peer list.
  *
  * May send additional group info in separate packets, including the topic, shared state, mod list,
@@ -2095,8 +2173,8 @@ static int handle_gc_sync_request(GC_Chat *chat, uint32_t peer_number, const uin
         return 0;
     }
 
-    if (!mono_time_is_timeout(chat->mono_time, gconn->last_sync_response, GC_PING_TIMEOUT)) {
-        LOGGER_DEBUG(chat->log, "sync request rate limit for peer %d", peer_number);
+    if (gc_sync_response_limited(chat, gconn)) {
+        LOGGER_DEBUG(chat->log, "sync request rate limit for peer %u", peer_number);
         return 0;
     }
 
@@ -2912,6 +2990,10 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
     add_gc_saved_peers(chat, gconn);
 
     set_gc_peerlist_checksum(chat);
+
+    if (!was_confirmed) {
+        send_gc_new_peer(chat, peer_number);
+    }
 
     if (c->peer_join != nullptr && !was_confirmed) {
         c->peer_join(c->messenger, chat->group_number, peer->peer_id, userdata);
