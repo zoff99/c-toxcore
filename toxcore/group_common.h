@@ -100,6 +100,7 @@ typedef struct GC_Connection {
     uint8_t     session_secret_key[ENC_SECRET_KEY_SIZE];   /* self session secret key for this peer */
     uint8_t     session_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* made with our session sk and peer's session pk */
     uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
+    bool        has_shared_key;  /* true once the shared key is made; until then it's all zeros */
 
     int         tcp_connection_num;
     int32_t     friend_number; /* the friend that invited this peer or that we invited, or -1 */
