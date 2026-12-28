@@ -154,6 +154,18 @@ static void move_secure_connection(TCP_Secure_Connection *con_new, TCP_Secure_Co
     crypto_memzero(con_old, sizeof(TCP_Secure_Connection));
 }
 
+/** Kill a TCP_Secure_Connection */
+non_null()
+static void kill_TCP_secure_connection(TCP_Secure_Connection *con)
+{
+    if (con->status == TCP_STATUS_NO_STATUS) {
+        return;
+    }
+
+    kill_sock(con->con.ns, con->con.sock);
+    wipe_secure_connection(con);
+}
+
 non_null()
 static void free_accepted_connection_array(TCP_Server *tcp_server)
 {
@@ -162,7 +174,7 @@ static void free_accepted_connection_array(TCP_Server *tcp_server)
     }
 
     for (uint32_t i = 0; i < tcp_server->size_accepted_connections; ++i) {
-        wipe_secure_connection(&tcp_server->accepted_connection_array[i]);
+        kill_TCP_secure_connection(&tcp_server->accepted_connection_array[i]);
     }
 
     free(tcp_server->accepted_connection_array);
@@ -268,14 +280,6 @@ static int del_accepted(TCP_Server *tcp_server, int index)
     }
 
     return 0;
-}
-
-/** Kill a TCP_Secure_Connection */
-non_null()
-static void kill_TCP_secure_connection(TCP_Secure_Connection *con)
-{
-    kill_sock(con->con.ns, con->con.sock);
-    wipe_secure_connection(con);
 }
 
 non_null()
@@ -1460,8 +1464,8 @@ void kill_TCP_server(TCP_Server *tcp_server)
 #endif
 
     for (uint32_t i = 0; i < MAX_INCOMING_CONNECTIONS; ++i) {
-        wipe_secure_connection(&tcp_server->incoming_connection_queue[i]);
-        wipe_secure_connection(&tcp_server->unconfirmed_connection_queue[i]);
+        kill_TCP_secure_connection(&tcp_server->incoming_connection_queue[i]);
+        kill_TCP_secure_connection(&tcp_server->unconfirmed_connection_queue[i]);
     }
 
     free_accepted_connection_array(tcp_server);
