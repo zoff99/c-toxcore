@@ -2488,6 +2488,15 @@ static int handle_send_peers(Group_Chats *g_c, uint32_t groupnumber, const uint8
 
         if (g->status == GROUPCHAT_STATUS_VALID
                 && pk_equal(d, nc_get_self_public_key(g_c->m->net_crypto))) {
+            // Do not take a peer number that another peer already has.
+            const int taken_index = get_peer_index(g, peer_num);
+            const int taken_frozen_index = get_frozen_index(g, peer_num);
+
+            if ((taken_index != -1 && !pk_equal(g->group[taken_index].real_pk, d))
+                    || (taken_frozen_index != -1 && !pk_equal(g->frozen[taken_frozen_index].real_pk, d))) {
+                return -1;
+            }
+
             g->peer_number = peer_num;
             g->status = GROUPCHAT_STATUS_CONNECTED;
 
