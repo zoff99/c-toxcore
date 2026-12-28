@@ -1196,6 +1196,15 @@ static int32_t resolve_bootstrap_node(Tox *tox, const char *host, uint16_t port,
         return -1;
     }
 
+    // Lookups don't go through the proxy, and the DNS server would see them.
+    IP parsed_ip;
+
+    if (tox->m->options.proxy_info.proxy_type != TCP_PROXY_NONE && !addr_parse_ip(host, &parsed_ip)) {
+        LOGGER_DEBUG(tox->m->log, "not looking up bootstrap node '%s': a proxy is set", host);
+        SET_ERROR_PARAMETER(error, TOX_ERR_BOOTSTRAP_BAD_HOST);
+        return -1;
+    }
+
     const int32_t count = net_getipport(host, root, TOX_SOCK_DGRAM);
 
     if (count == -1) {
