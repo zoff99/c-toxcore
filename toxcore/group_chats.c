@@ -5672,6 +5672,10 @@ static int handle_gc_message_ack(const GC_Chat *chat, GC_Connection *gconn, cons
         return 0;
     }
 
+    if (gconn->send_array == nullptr) {
+        return 0;
+    }
+
     const uint64_t tm = mono_time_get(chat->mono_time);
     const uint16_t idx = gcc_get_array_index(message_id);
 
@@ -7202,7 +7206,7 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
 
     // Only confirmed peers count towards the peer limit, so limit the
     // unconfirmed ones too. Joining a full group adds about that many.
-    if (chat->numpeers - get_gc_confirmed_numpeers(chat) >= get_gc_peer_limit(chat)) {
+    if (chat->numpeers - get_gc_confirmed_numpeers(chat) >= min_u16(get_gc_peer_limit(chat), MAX_GC_UNCONFIRMED_PEERS)) {
         LOGGER_DEBUG(chat->log, "Not adding peer: too many unconfirmed peers");
         return -1;
     }
@@ -7225,21 +7229,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
         }
     }
 
-    GC_Message_Array_Entry *send = (GC_Message_Array_Entry *)calloc(GCC_BUFFER_SIZE, sizeof(GC_Message_Array_Entry));
-    GC_Message_Array_Entry *recv = (GC_Message_Array_Entry *)calloc(GCC_BUFFER_SIZE, sizeof(GC_Message_Array_Entry));
-
-    if (send == nullptr || recv == nullptr) {
-        LOGGER_ERROR(chat->log, "Failed to allocate memory for gconn buffers");
-
-        if (tcp_connection_num != -1) {
-            kill_tcp_connection_to(chat->tcp_conn, tcp_connection_num);
-        }
-
-        free(send);
-        free(recv);
-        return -1;
-    }
-
     GC_Peer *tmp_group = (GC_Peer *)realloc(chat->group, (chat->numpeers + 1) * sizeof(GC_Peer));
 
     if (tmp_group == nullptr) {
@@ -7249,8 +7238,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
             kill_tcp_connection_to(chat->tcp_conn, tcp_connection_num);
         }
 
-        free(send);
-        free(recv);
         return -1;
     }
 
@@ -7262,9 +7249,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
     };
 
     GC_Connection *gconn = &chat->group[peer_number].gconn;
-
-    gconn->send_array = send;
-    gconn->recv_array = recv;
 
     gcc_set_ip_port(gconn, ipp);
     chat->group[peer_number].role = GR_USER;
