@@ -279,8 +279,14 @@ chmod a+rx $_HOME_/script/do_it___external.sh
 
 system_to_build_for="ctoxcore_001_filc_ub22"
 
+# no terminal when started from CI
+tty_flags_=""
+if [ -t 0 ]; then
+    tty_flags_="-ti"
+fi
+
 cd $_HOME_/
-docker run -ti --rm \
+docker run $tty_flags_ --rm \
   -v $_HOME_/artefacts:/artefacts \
   -v $_HOME_/script:/script \
   -v $_HOME_/../:/c-toxcore \
