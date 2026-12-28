@@ -1,0 +1,68 @@
+name: filc_tests
+
+# Compile toxcore and toxav with Fil-C (a memory safe C compiler) and run the
+# tests with it, see .localrun/run_docker_filc.sh
+# This takes long, so it is only started by hand.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "which tests to run (custom includes unit, all = custom + heavy)"
+        type: choice
+        default: all
+        options:
+          - unit
+          - custom
+          - heavy
+          - all
+      heavy_seconds:
+        description: "seconds for each job of the heavy tests"
+        default: "120"
+
+jobs:
+  filc-tests:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: build the docker image with Fil-C and all libraries
+        run: .localrun/run_docker_filc.sh build
+
+      - name: auto tests, gtest unit tests and unit_test/
+        if: ${{ inputs.mode == 'unit' }}
+        run: |
+          rc=0
+          .localrun/run_docker_filc.sh || rc=$?
+          mkdir -p filc_logs/unit
+          cp -a .localrun/artefacts/filc/. filc_logs/unit/ || true
+          exit $rc
+
+      - name: auto tests, gtest unit tests, unit_test/ and custom_tests/
+        if: ${{ inputs.mode == 'custom' || inputs.mode == 'all' }}
+        run: |
+          rc=0
+          .localrun/run_docker_filc.sh custom || rc=$?
+          mkdir -p filc_logs/custom
+          cp -a .localrun/artefacts/filc/. filc_logs/custom/ || true
+          exit $rc
+
+      - name: heavy tests
+        if: ${{ !cancelled() && (inputs.mode == 'heavy' || inputs.mode == 'all') }}
+        env:
+          HEAVY_SECONDS_INPUT: ${{ inputs.heavy_seconds }}
+        run: |
+          rc=0
+          .localrun/run_docker_filc.sh heavy "$HEAVY_SECONDS_INPUT" || rc=$?
+          mkdir -p filc_logs/heavy
+          cp -a .localrun/artefacts/filc/. filc_logs/heavy/ || true
+          exit $rc
+
+      - name: upload logs
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: filc_logs
+          path: filc_logs/
+          if-no-files-found: warn
