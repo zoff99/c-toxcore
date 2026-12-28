@@ -3321,6 +3321,14 @@ non_null(1, 3) nullable(4)
 bool crypto_connection_status(
     const Net_Crypto *c, int crypt_connection_id, bool *direct_connected, uint32_t *online_tcp_relays);
 
+/** @brief Return the IP_Port that should be used to send packets to the other peer.
+ *
+ * @retval IP_Port with family 0 on failure.
+ * @return IP_Port on success.
+ */
+non_null()
+IP_Port crypto_connection_ip_port(const Net_Crypto *c, int crypt_connection_id);
+
 /** @brief Generate our public and private keys.
  * Only call this function the first time the program starts.
  */
@@ -4186,6 +4194,7 @@ void sanctions_list_cleanup(Moderation *moderation);
 #define MAX_GC_PASSWORD_SIZE 32
 #define MAX_GC_SAVED_INVITES 10
 #define MAX_GC_PEERS_DEFAULT 100
+#define MAX_GC_UNCONFIRMED_PEERS 1024
 #define MAX_GC_SAVED_TIMEOUTS 12
 #define GC_MAX_SAVED_PEERS 100
 #define GC_SAVED_PEER_SIZE (ENC_PUBLIC_KEY_SIZE + sizeof(Node_format) + sizeof(IP_Port))
@@ -4241,10 +4250,10 @@ typedef struct GC_Connection {
     uint64_t send_message_id;   /* message_id of the next message we send to peer */
 
     uint16_t send_array_start;   /* send_array index of oldest item */
-    GC_Message_Array_Entry *send_array;
+    GC_Message_Array_Entry *send_array;   /* allocated for the first message we send */
 
     uint64_t received_message_id;   /* message_id of peer's last message to us */
-    GC_Message_Array_Entry *recv_array;
+    GC_Message_Array_Entry *recv_array;   /* allocated for the first message we store */
 
     uint64_t    last_chunk_id;  /* The message ID of the last packet fragment we received */
 
@@ -4254,7 +4263,9 @@ typedef struct GC_Connection {
     uint8_t     session_public_key[ENC_PUBLIC_KEY_SIZE];   /* self session public key for this peer */
     uint8_t     session_secret_key[ENC_SECRET_KEY_SIZE];   /* self session secret key for this peer */
     uint8_t     session_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* made with our session sk and peer's session pk */
+    uint8_t     session_other_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* the old or new shared key during a key rotation */
     uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
+    bool        has_shared_key;  /* true once the shared key is made; until then it's all zeros */
 
     int         tcp_connection_num;
     int32_t     friend_number; /* the friend that invited this peer or that we invited, or -1 */
@@ -4276,6 +4287,7 @@ typedef struct GC_Connection {
     uint16_t    synced_roles_checksum;  /* the roles checksum of the last state sync request this peer answered */
     bool        roles_checksum_synced;  /* whether synced_roles_checksum is set */
     bool        sync_requested;  /* whether we asked this peer for its peers */
+    bool        needs_peer_exchange;  /* whether this peer accepted us, but we didn't exchange peer info yet */
     uint16_t    sync_responses;  /* the sync responses this peer sent since we last asked */
     uint8_t     oob_relay_pk[CRYPTO_PUBLIC_KEY_SIZE];
     bool        self_is_closer; /* true if we're "closer" to the chat_id than this peer (uses real pk's) */
@@ -4291,6 +4303,8 @@ typedef struct GC_Connection {
 
     uint64_t    last_key_rotation;  /* the last time we rotated session keys for this peer */
     bool        pending_key_rotation_request;
+    bool        has_old_shared_key;  /* true if the peer may still use the old key, which is in `session_other_shared_key` */
+    bool        has_new_shared_key;  /* true if we use the key in `session_other_shared_key` once the peer does */
 
     bool        pending_delete;  /* true if this peer has been marked for deletion */
     bool        delete_this_iteration;  /* true if this peer should be deleted this do_gc() iteration*/
@@ -4482,7 +4496,6 @@ typedef struct GC_Chat {
     uint8_t     m_group_public_key[CRYPTO_PUBLIC_KEY_SIZE];  // public key for group's messenger friend connection
     int         friend_connection_id;  // identifier for group's messenger friend connection
 
-    bool        flag_exit;  // true if the group will be deleted after the next do_gc() iteration
     uint64_t    exit_time;  // when we left the group, in CS_LEAVING
 } GC_Chat;
 
@@ -6817,6 +6830,10 @@ struct Tox_Options {
 
     /**
      * Pass communications through a proxy.
+     *
+     * If this is set, `tox_bootstrap` and `tox_add_tcp_relay` only take IP
+     * addresses. We can't look up names through the proxy, and the DNS server
+     * would see them otherwise.
      */
     Tox_Proxy_Type proxy_type;
 
@@ -11512,7 +11529,8 @@ typedef enum Tox_Err_Group_Invite_Accept {
 /**
  * Accept an invite to a group chat that the client previously received from a friend. The invite
  * is only valid while the inviter is present in the group.
- * If we're already in the group, this returns its group number.
+ * If we're already in the group, this returns its group number. If we aren't
+ * connected to anyone there, it also tries to connect to the inviter.
  *
  * @param invite_data The invite data received from the `group_invite` event.
  * @param length The length of the invite data.
@@ -14127,11 +14145,9 @@ int gc_invite_friend(const GC_Session *c, GC_Chat *chat, int32_t friend_number,
 non_null(1, 2) nullable(3)
 int gc_group_exit(GC_Session *c, GC_Chat *chat, const uint8_t *message, uint16_t length);
 
-/** @brief Returns true if `chat` is a valid group chat.
+/** @brief Return true if we're in the group.
  *
- * A valid group chat constitutes an initialized chat instance with a non-zero shared state version.
- * The shared state version will be non-zero either if a peer has created the group, or if
- * they have ever successfully connected to the group.
+ * This includes groups we haven't connected to yet, but not the ones we left.
  */
 non_null()
 bool gc_group_is_valid(const GC_Chat *chat);
@@ -14191,12 +14207,9 @@ bool handle_gc_lossless_helper(const GC_Session *c, GC_Chat *chat, uint32_t peer
 non_null()
 bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, const uint8_t *data, uint16_t length);
 
-/** @brief Return true if `chat_id` is not present in our group sessions array.
- *
- * `length` must be at least CHAT_ID_SIZE bytes in length.
- */
+/** @brief Return true if we aren't in the group with `chat_id`, or aren't connected to anyone in it. */
 non_null()
-bool group_not_added(const GC_Session *c, const uint8_t *chat_id, uint32_t length);
+bool gc_needs_invite(const GC_Session *c, const uint8_t chat_id[CHAT_ID_SIZE]);
 
 /** @brief Handles an invite confirmed packet.
  *
@@ -22796,6 +22809,14 @@ static int handle_status(void *object, int number, bool status, void *userdata)
         friend_con->ping_lastrecv = mono_time_get(fr_c->mono_time);
         friend_con->share_relays_lastsent = 0;
         onion_set_friend_online(fr_c->onion_c, friend_con->onion_friendnum, status);
+
+        // Friends can connect to us before we find them in the DHT.
+        const IP_Port ip_port = crypto_connection_ip_port(fr_c->net_crypto, friend_con->crypt_connection_id);
+
+        if (ipport_isset(&ip_port)) {
+            friend_con->dht_ip_port = ip_port;
+            friend_con->dht_ip_port_lastrecv = mono_time_get(fr_c->mono_time);
+        }
     } else {  /* Went offline. */
         if (friend_con->status != FRIENDCONN_STATUS_CONNECTING) {
             status_changed = true;
@@ -26583,10 +26604,6 @@ static int handle_send_peers(Group_Chats *g_c, uint32_t groupnumber, const uint8
 
         const int peer_index = addpeer(g_c, groupnumber, d, d + CRYPTO_PUBLIC_KEY_SIZE, peer_num, userdata, false, true);
 
-        if (peer_index == -1) {
-            return -1;
-        }
-
         d += CRYPTO_PUBLIC_KEY_SIZE * 2;
         const uint8_t name_length = *d;
         d += 1;
@@ -26595,7 +26612,8 @@ static int handle_send_peers(Group_Chats *g_c, uint32_t groupnumber, const uint8
             return -1;
         }
 
-        if (!g->group[peer_index].nick_updated) {
+        // Frozen peers have no index. We still need the peers after them.
+        if (peer_index != -1 && !g->group[peer_index].nick_updated) {
             setnick(g_c, groupnumber, peer_index, d, name_length, userdata, true);
         }
 
@@ -28140,7 +28158,6 @@ non_null() static bool group_number_valid(const GC_Session *c, int group_number)
 non_null() static int peer_update(const GC_Chat *chat, const GC_Peer *peer, uint32_t peer_number);
 non_null() static void group_delete(GC_Session *c, GC_Chat *chat);
 non_null() static void group_cleanup(GC_Session *c, GC_Chat *chat);
-non_null() static bool group_exists(const GC_Session *c, const uint8_t *chat_id);
 non_null() static void add_tcp_relays_to_chat(const GC_Session *c, GC_Chat *chat);
 non_null(1, 2) nullable(4)
 static bool peer_delete(const GC_Session *c, GC_Chat *chat, uint32_t peer_number, void *userdata);
@@ -28152,10 +28169,12 @@ non_null() static bool saved_peer_is_valid(const GC_SavedPeerInfo *saved_peer);
 static const GC_Chat empty_gc_chat = {nullptr};
 
 non_null()
-static void kill_group_friend_connection(const GC_Session *c, const GC_Chat *chat)
+static void kill_group_friend_connection(const GC_Session *c, GC_Chat *chat)
 {
     if (chat->friend_connection_id != -1) {
         m_kill_group_connection(c->messenger, chat);
+        // The next friend may get this id.
+        chat->friend_connection_id = -1;
     }
 }
 
@@ -29020,6 +29039,15 @@ static bool peer_is_moderator(const GC_Chat *chat, uint32_t peer_number)
     return mod_list_verify_sig_pk(&chat->moderation, get_sig_pk(gconn->addr.public_key));
 }
 
+/** Returns true if an observer set the topic, as far as we know. */
+non_null()
+static bool topic_is_by_observer(const GC_Chat *chat)
+{
+    const int peer_number = get_peer_number_of_sig_pk(chat, chat->topic_info.public_sig_key);
+
+    return peer_number >= 0 && peer_is_observer(chat, peer_number);
+}
+
 /** @brief Iterates through the peerlist and updates group roles according to the
  * current group state.
  *
@@ -29084,6 +29112,12 @@ static void update_gc_peer_roles(GC_Chat *chat)
 
     if (conflicts && !self_gc_is_founder(chat)) {
         set_gc_shared_state_version(chat, 0);  // need a new shared state
+    }
+
+    // New peers don't accept the topic of an observer.
+    if (self_gc_is_founder(chat) && topic_is_by_observer(chat)
+            && gc_set_topic(chat, chat->topic_info.topic, chat->topic_info.length) != 0) {
+        LOGGER_WARNING(chat->log, "Failed to sign the topic of an observer");
     }
 }
 
@@ -29470,6 +29504,46 @@ static bool sign_gc_shared_state(GC_Chat *chat)
     return true;
 }
 
+/** @brief Decrypts a packet from a peer.
+ *
+ * During a key rotation, we accept packets with both keys until the peer uses the new one.
+ *
+ * Return length of decrypted data on success.
+ * Return -1 on failure.
+ */
+non_null()
+static int decrypt_group_packet(GC_Connection *gconn, const uint8_t *packet, uint16_t length, uint8_t *plain)
+{
+    const uint8_t *const encrypted = packet + CRYPTO_NONCE_SIZE;
+    const uint16_t encrypted_len = length - CRYPTO_NONCE_SIZE;
+
+    int plain_len = decrypt_data_symmetric(gconn->session_shared_key, packet, encrypted, encrypted_len, plain);
+
+    if (plain_len >= 0) {
+        if (gconn->has_old_shared_key) {
+            crypto_memzero(gconn->session_other_shared_key, sizeof(gconn->session_other_shared_key));
+            gconn->has_old_shared_key = false;
+        }
+
+        return plain_len;
+    }
+
+    if (!gconn->has_old_shared_key && !gconn->has_new_shared_key) {
+        return plain_len;
+    }
+
+    plain_len = decrypt_data_symmetric(gconn->session_other_shared_key, packet, encrypted, encrypted_len, plain);
+
+    // The peer uses the new key now, so we can too.
+    if (plain_len >= 0 && gconn->has_new_shared_key) {
+        memcpy(gconn->session_shared_key, gconn->session_other_shared_key, sizeof(gconn->session_shared_key));
+        crypto_memzero(gconn->session_other_shared_key, sizeof(gconn->session_other_shared_key));
+        gconn->has_new_shared_key = false;
+    }
+
+    return plain_len;
+}
+
 /** @brief Decrypts data using the shared key associated with `gconn`.
  *
  * The packet payload should begin with a nonce.
@@ -29482,12 +29556,17 @@ static bool sign_gc_shared_state(GC_Chat *chat)
  * Return -3 if plaintext payload length is invalid.
  */
 non_null(1, 2, 3, 5, 6) nullable(4)
-static int group_packet_unwrap(const Logger *log, const GC_Connection *gconn, uint8_t *data, uint64_t *message_id,
+static int group_packet_unwrap(const Logger *log, GC_Connection *gconn, uint8_t *data, uint64_t *message_id,
                                uint8_t *packet_type, const uint8_t *packet, uint16_t length)
 {
     if (length <= CRYPTO_NONCE_SIZE) {
         LOGGER_FATAL(log, "Invalid packet length: %u", length);
         return -1;
+    }
+
+    // Anyone can encrypt with an all-zero key.
+    if (!gconn->has_shared_key) {
+        return -2;
     }
 
     uint8_t *plain = (uint8_t *)malloc(length);
@@ -29497,8 +29576,7 @@ static int group_packet_unwrap(const Logger *log, const GC_Connection *gconn, ui
         return -1;
     }
 
-    int plain_len = decrypt_data_symmetric(gconn->session_shared_key, packet, packet + CRYPTO_NONCE_SIZE,
-                                           length - CRYPTO_NONCE_SIZE, plain);
+    int plain_len = decrypt_group_packet(gconn, packet, length, plain);
 
     if (plain_len <= 0) {
         free(plain);
@@ -29735,9 +29813,30 @@ non_null() static bool send_gc_handshake_packet(const GC_Chat *chat, GC_Connecti
         uint8_t request_type, uint8_t join_type);
 non_null() static bool send_gc_oob_handshake_request(const GC_Chat *chat, const GC_Connection *gconn);
 
+/** @brief Exchanges peer info with a peer that didn't let us in.
+ *
+ * This happens if we found the peer before one of us was in the group.
+ *
+ * Returns true on success, or if there is nothing to do.
+ */
+non_null()
+static bool send_gc_known_peer_exchange(const GC_Chat *chat, const uint8_t *public_key)
+{
+    GC_Connection *gconn = get_gc_connection(chat, get_peer_number_of_enc_pk(chat, public_key, false));
+
+    if (gconn == nullptr || !gconn->handshaked || gconn->confirmed
+            || gconn->pending_handshake_type != HS_INVITE_REQUEST) {
+        return true;
+    }
+
+    gconn->pending_handshake_type = HS_PEER_INFO_EXCHANGE;
+
+    return send_gc_peer_exchange(chat, gconn);
+}
+
 /** @brief Unpacks a sync announce.
  *
- * If the announced peer is not already in our peer list, we attempt to
+ * If the announced peer is not already confirmed, we attempt to
  * initiate a peer info exchange with them.
  *
  * Return true on success (whether or not the peer was added).
@@ -29773,7 +29872,7 @@ static bool unpack_gc_sync_announce(GC_Chat *chat, const uint8_t *data, const ui
     }
 
     if (new_peer_number == -2) {  // peer already added
-        return true;
+        return send_gc_known_peer_exchange(chat, announce.peer_public_key);
     }
 
     if (new_peer_number > 0) {
@@ -29813,6 +29912,16 @@ static bool unpack_gc_sync_announce(GC_Chat *chat, const uint8_t *data, const ui
     LOGGER_FATAL(chat->log, "got impossible return value %d", new_peer_number);
 
     return false;
+}
+
+/** @brief Tell the client that we're in the group, once each time we connect to it. */
+non_null(1, 2) nullable(3)
+static void self_joined(const GC_Session *c, GC_Chat *chat, void *userdata)
+{
+    if (c->self_join != nullptr && chat->time_connected == 0) {
+        c->self_join(c->messenger, chat->group_number, userdata);
+        chat->time_connected = mono_time_get(chat->mono_time);
+    }
 }
 
 /** @brief Handles a sync response packet.
@@ -29868,14 +29977,7 @@ static int handle_gc_sync_response(const GC_Session *c, GC_Chat *chat, uint32_t 
         return -1;
     }
 
-    if (!send_gc_peer_exchange(chat, gconn)) {
-        LOGGER_WARNING(chat->log, "Failed to send peer exchange on sync response");
-    }
-
-    if (c->self_join != nullptr && chat->time_connected == 0) {
-        c->self_join(c->messenger, chat->group_number, userdata);
-        chat->time_connected = mono_time_get(chat->mono_time);
-    }
+    self_joined(c, chat, userdata);
 
     return 0;
 }
@@ -30031,6 +30133,63 @@ static bool sync_response_send_state(GC_Chat *chat, GC_Connection *gconn, uint32
     return true;
 }
 
+/** Returns true if we sent a sync response to this peer less than `GC_PING_TIMEOUT` seconds ago. */
+non_null()
+static bool gc_sync_response_limited(const GC_Chat *chat, const GC_Connection *gconn)
+{
+    return !mono_time_is_timeout(chat->mono_time, gconn->last_sync_response, GC_PING_TIMEOUT);
+}
+
+/** @brief Sends a new peer to all peers that got our peer list shortly before.
+ *
+ * We ignore their sync requests for now.
+ */
+non_null()
+static void send_gc_new_peer(const GC_Chat *chat, uint32_t peer_number)
+{
+    const GC_Connection *new_gconn = get_gc_connection(chat, peer_number);
+
+    if (new_gconn == nullptr) {
+        return;
+    }
+
+    GC_Announce announce = {0};
+
+    if (!create_sync_announce(chat, new_gconn, peer_number, &announce)) {
+        return;
+    }
+
+    uint8_t data[GCA_ANNOUNCE_MAX_SIZE];
+    const int length = gca_pack_announce(chat->log, data, sizeof(data), &announce);
+
+    if (length <= 0) {
+        LOGGER_WARNING(chat->log, "Failed to pack announce: %d", length);
+        return;
+    }
+
+    for (uint32_t i = 1; i < chat->numpeers; ++i) {
+        GC_Connection *gconn = get_gc_connection(chat, i);
+
+        if (i == peer_number || gconn == nullptr || !gconn->handshaked || !gc_sync_response_limited(chat, gconn)) {
+            continue;
+        }
+
+        // Only peers that joined through us need this.
+        if (gconn->pending_handshake_type != HS_INVITE_REQUEST) {
+            continue;
+        }
+
+        // The new peer knows this one from our list.
+        if (gconn->confirmed && new_gconn->last_sync_response > 0) {
+            continue;
+        }
+
+        if (!send_gc_sync_response(chat, gconn, data, (uint16_t)length)) {
+            LOGGER_WARNING(chat->log, "Failed to send new peer to peer %u", i);
+        }
+    }
+}
+
 /** @brief Handles a sync request packet and sends a response containing the peer list.
  *
  * May send additional group info in separate packets, including the topic, shared state, mod list,
@@ -30066,8 +30225,8 @@ static int handle_gc_sync_request(GC_Chat *chat, uint32_t peer_number, const uin
         return 0;
     }
 
-    if (!mono_time_is_timeout(chat->mono_time, gconn->last_sync_response, GC_PING_TIMEOUT)) {
-        LOGGER_DEBUG(chat->log, "sync request rate limit for peer %d", peer_number);
+    if (gc_sync_response_limited(chat, gconn)) {
+        LOGGER_DEBUG(chat->log, "sync request rate limit for peer %u", peer_number);
         return 0;
     }
 
@@ -30215,6 +30374,9 @@ static bool send_gc_invite_response(const GC_Chat *chat, GC_Connection *gconn)
 non_null()
 static int handle_gc_invite_response(GC_Chat *chat, GC_Connection *gconn)
 {
+    // After a restart, the peer doesn't know us any more.
+    gconn->needs_peer_exchange = true;
+
     const uint16_t flags = GF_PEERS | GF_TOPIC | GF_STATE;
 
     if (!send_gc_sync_request(chat, gconn, flags)) {
@@ -30439,6 +30601,21 @@ static void gc_state_sync_answered(GC_Connection *gconn)
     gconn->roles_checksum_requested = false;
 }
 
+/** @brief Checks whether our topic still counts.
+ *
+ * It doesn't if whoever set it can't do that any more, or if the founder locked and unlocked the topic
+ * since then.
+ */
+non_null()
+static bool own_topic_counts(const GC_Chat *chat)
+{
+    if (group_topic_lock_enabled(chat)) {
+        return mod_list_verify_sig_pk(&chat->moderation, chat->topic_info.public_sig_key);
+    }
+
+    return chat->topic_info.version == chat->shared_state.topic_lock && !topic_is_by_observer(chat);
+}
+
 /** @brief Compares the supplied values with our own state and returns the appropriate
  * sync flags for a sync request.
  */
@@ -30472,13 +30649,21 @@ static uint16_t gc_make_sync_flags(const GC_Chat *chat, const GC_Connection *gco
         }
     }
 
+    const bool is_other = topic_version != chat->topic_info.version || topic_checksum != chat->topic_info.checksum;
+
     if (group_topic_lock_enabled(chat)) {
-        if (topic_version > chat->topic_info.version ||
-                (topic_version == chat->topic_info.version && topic_checksum > chat->topic_info.checksum)) {
+        const bool is_newer = topic_version > chat->topic_info.version ||
+                              (topic_version == chat->topic_info.version && topic_checksum > chat->topic_info.checksum);
+
+        if (is_newer || (is_other && !own_topic_counts(chat))) {
             sync_flags |= GF_TOPIC;
         }
-    } else if (topic_checksum > chat->topic_info.checksum) {
-        sync_flags |= GF_TOPIC;
+    } else {
+        const bool theirs_counts = topic_version == chat->shared_state.topic_lock;
+
+        if ((is_other && theirs_counts && !own_topic_counts(chat)) || topic_checksum > chat->topic_info.checksum) {
+            sync_flags |= GF_TOPIC;
+        }
     }
 
     return sync_flags;
@@ -30864,6 +31049,11 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
     const bool was_confirmed = gconn->confirmed;
     gconn->confirmed = true;
 
+    // Introduce ourselves first. Peers ignore messages from unknown peers.
+    if (!was_confirmed && !send_self_to_peer(chat, gconn)) {
+        LOGGER_WARNING(chat->log, "Failed to send our info to a new peer");
+    }
+
     if (was_confirmed && new_nick && c->nick_change != nullptr) {
         c->nick_change(c->messenger, chat->group_number, peer->peer_id, peer->nick, peer->nick_length, userdata);
     }
@@ -30877,6 +31067,16 @@ static int handle_gc_peer_info_response(const GC_Session *c, GC_Chat *chat, uint
     add_gc_saved_peers(chat, gconn);
 
     set_gc_peerlist_checksum(chat);
+
+    if (!was_confirmed) {
+        send_gc_new_peer(chat, peer_number);
+    }
+
+    // New members can't sync us after a restart, because they don't know the group yet.
+    if (chat->connection_state == CS_CONNECTING && chat->shared_state.version > 0) {
+        chat->connection_state = CS_CONNECTED;
+        self_joined(c, chat, userdata);
+    }
 
     if (c->peer_join != nullptr && !was_confirmed) {
         c->peer_join(c->messenger, chat->group_number, peer->peer_id, userdata);
@@ -31918,12 +32118,7 @@ static bool send_peer_key_rotation_request(const GC_Chat *chat, GC_Connection *g
     // Only the peer closest to the chat_id sends requests. This is to prevent both peers from sending
     // requests at the same time and ending up with a different resulting shared key
     if (!gconn->self_is_closer) {
-        // if this peer hasn't sent us a rotation request in a reasonable timeframe we drop their connection
-        if (mono_time_is_timeout(chat->mono_time, gconn->last_key_rotation, GC_KEY_ROTATION_TIMEOUT + GC_PING_TIMEOUT)) {
-            gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_TIMEOUT, nullptr, 0);
-        }
-
-        return true;
+        return false;
     }
 
     uint8_t packet[1 + ENC_PUBLIC_KEY_SIZE];
@@ -32101,10 +32296,18 @@ static bool handle_gc_topic_validate(const GC_Chat *chat, const GC_Peer *peer, c
             return false;
         }
 
-        if (topic_info->version < chat->topic_info.version) {
+        if (topic_info->version < chat->topic_info.version && own_topic_counts(chat)) {
             return false;
         }
     } else {
+        // When we join, we get the first topic from a peer that we don't know yet.
+        const bool joining = chat->connection_state != CS_CONNECTED;
+
+        if (!joining && !peer->gconn.confirmed) {
+            LOGGER_DEBUG(chat->log, "Ignoring topic from an unconfirmed peer");
+            return false;
+        }
+
         uint8_t public_enc_key[ENC_PUBLIC_KEY_SIZE];
 
         if (gc_get_enc_pk_from_sig_pk(chat, public_enc_key, topic_info->public_sig_key)) {
@@ -32112,15 +32315,24 @@ static bool handle_gc_topic_validate(const GC_Chat *chat, const GC_Peer *peer, c
                 LOGGER_DEBUG(chat->log, "Invalid topic signature (sanctioned peer attempted to change topic)");
                 return false;
             }
+        } else if (!joining && peer->role == GR_OBSERVER) {
+            // The setter may have left, but observers could also make a new key.
+            LOGGER_DEBUG(chat->log, "Invalid topic signature (observer sent the topic of an unknown peer)");
+            return false;
         }
 
-        if (topic_info->version == chat->shared_state.topic_lock) {
+        // When we just connected, an old topic is better than none.
+        const bool accept_old = !own_topic_counts(chat)
+                                && !mono_time_is_timeout(chat->mono_time, chat->time_connected, GC_PING_TIMEOUT);
+
+        if (topic_info->version == chat->shared_state.topic_lock || accept_old) {
             // always accept topic on initial connection
             if (!mono_time_is_timeout(chat->mono_time, chat->time_connected, GC_PING_TIMEOUT)) {
                 return true;
             }
 
-            if (chat->topic_prev_checksum == topic_info->checksum &&
+            // If several members change the topic at once, the founder decides.
+            if (peer->role != GR_FOUNDER && own_topic_counts(chat) && chat->topic_prev_checksum == topic_info->checksum &&
                     !mono_time_is_timeout(chat->mono_time, chat->topic_time_set, GC_CONFIRMED_PEER_TIMEOUT)) {
                 LOGGER_DEBUG(chat->log, "Topic reversion (probable sync error)");
                 return false;
@@ -32164,6 +32376,11 @@ static int handle_gc_topic(const GC_Session *c, GC_Chat *chat, const GC_Peer *pe
     }
 
     const uint8_t *signature = data;
+
+    // We get most topics twice, because the founder sends them again.
+    if (memcmp(signature, chat->topic_sig, SIGNATURE_SIZE) == 0) {
+        return 0;
+    }
 
     if (crypto_sign_verify_detached(signature, data + SIGNATURE_SIZE, length - SIGNATURE_SIZE,
                                     topic_info.public_sig_key) == -1) {
@@ -32227,12 +32444,15 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
             return 0;
         }
 
+        memcpy(gconn->session_other_shared_key, gconn->session_shared_key, CRYPTO_SHARED_KEY_SIZE);
+
         // now that we have response we can compute our new shared key and begin using it
         if (!gcc_make_session_shared_key(gconn, sender_public_session_key)) {
             LOGGER_WARNING(chat->log, "failed generating session shared key with peer %u", gconn->public_key_hash);
             return -2;
         }
 
+        gconn->has_old_shared_key = true;
         gconn->pending_key_rotation_request = false;
 
         return 0;
@@ -32243,45 +32463,25 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         return 0;
     }
 
-    uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
-    uint8_t new_session_pk[ENC_PUBLIC_KEY_SIZE];
-    uint8_t new_session_sk[ENC_SECRET_KEY_SIZE];
-    uint8_t new_session_shared_key[CRYPTO_SHARED_KEY_SIZE];
-
-    net_pack_bool(&response[0], true);
-
-    crypto_memlock(new_session_sk, sizeof(new_session_sk));
-
-    create_gc_session_keypair(chat->log, chat->rng, new_session_pk, new_session_sk);
+    create_gc_session_keypair(chat->log, chat->rng, gconn->session_public_key, gconn->session_secret_key);
 
     // equivalent to gcc_make_session_shared_key()
-    if (encrypt_precompute(sender_public_session_key, new_session_sk, new_session_shared_key) != 0) {
-        crypto_memzero(new_session_sk, sizeof(new_session_sk));
-        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+    if (encrypt_precompute(sender_public_session_key, gconn->session_secret_key, gconn->session_other_shared_key) != 0) {
         return -2;
     }
 
-    memcpy(response + 1, new_session_pk, ENC_PUBLIC_KEY_SIZE);
+    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
+
+    uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
+    net_pack_bool(&response[0], true);
+    memcpy(response + 1, gconn->session_public_key, ENC_PUBLIC_KEY_SIZE);
 
     if (!send_lossless_group_packet(chat, gconn, response, sizeof(response), GP_KEY_ROTATION)) {
-        // Don't really care about zeroing the secret key here, because we failed, but
-        // we're doing it anyway for symmetry with the memzero+munlock below, where we
-        // really do care about it.
-        crypto_memzero(new_session_sk, sizeof(new_session_sk));
-        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
         return -3;
     }
 
-    // save new keys AFTER sending response packet with old key
-    memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
-    memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
-    memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
-    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
-
-    crypto_memzero(new_session_sk, sizeof(new_session_sk));
-    crypto_memunlock(new_session_sk, sizeof(new_session_sk));
-    crypto_memzero(new_session_shared_key, sizeof(new_session_shared_key));
-
+    // We keep using the old key until the peer has our response, as it can get lost.
+    gconn->has_new_shared_key = true;
     gconn->last_key_rotation = mono_time_get(chat->mono_time);
 
     return 0;
@@ -33555,6 +33755,10 @@ static int handle_gc_message_ack(const GC_Chat *chat, GC_Connection *gconn, cons
         return 0;
     }
 
+    if (gconn->send_array == nullptr) {
+        return 0;
+    }
+
     const uint64_t tm = mono_time_get(chat->mono_time);
     const uint16_t idx = gcc_get_array_index(message_id);
 
@@ -34171,7 +34375,8 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
 
     set_sig_pk(gconn->addr.public_key, public_sig_key);
 
-    if (join_type == HJ_PUBLIC && !is_public_chat(chat)) {
+    // Before our first sync, we don't know whether the group is public.
+    if (join_type == HJ_PUBLIC && !is_public_chat(chat) && chat->shared_state.version > 0) {
         LOGGER_DEBUG(chat->log, "Ignoring invalid invite request");
         gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         return -1;
@@ -35085,7 +35290,7 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
 
     // Only confirmed peers count towards the peer limit, so limit the
     // unconfirmed ones too. Joining a full group adds about that many.
-    if (chat->numpeers - get_gc_confirmed_numpeers(chat) >= get_gc_peer_limit(chat)) {
+    if (chat->numpeers - get_gc_confirmed_numpeers(chat) >= min_u16(get_gc_peer_limit(chat), MAX_GC_UNCONFIRMED_PEERS)) {
         LOGGER_DEBUG(chat->log, "Not adding peer: too many unconfirmed peers");
         return -1;
     }
@@ -35108,21 +35313,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
         }
     }
 
-    GC_Message_Array_Entry *send = (GC_Message_Array_Entry *)calloc(GCC_BUFFER_SIZE, sizeof(GC_Message_Array_Entry));
-    GC_Message_Array_Entry *recv = (GC_Message_Array_Entry *)calloc(GCC_BUFFER_SIZE, sizeof(GC_Message_Array_Entry));
-
-    if (send == nullptr || recv == nullptr) {
-        LOGGER_ERROR(chat->log, "Failed to allocate memory for gconn buffers");
-
-        if (tcp_connection_num != -1) {
-            kill_tcp_connection_to(chat->tcp_conn, tcp_connection_num);
-        }
-
-        free(send);
-        free(recv);
-        return -1;
-    }
-
     GC_Peer *tmp_group = (GC_Peer *)realloc(chat->group, (chat->numpeers + 1) * sizeof(GC_Peer));
 
     if (tmp_group == nullptr) {
@@ -35132,8 +35322,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
             kill_tcp_connection_to(chat->tcp_conn, tcp_connection_num);
         }
 
-        free(send);
-        free(recv);
         return -1;
     }
 
@@ -35145,9 +35333,6 @@ int peer_add(GC_Chat *chat, const IP_Port *ipp, const uint8_t *public_key)
     };
 
     GC_Connection *gconn = &chat->group[peer_number].gconn;
-
-    gconn->send_array = send;
-    gconn->recv_array = recv;
 
     gcc_set_ip_port(gconn, ipp);
     chat->group[peer_number].role = GR_USER;
@@ -35259,6 +35444,14 @@ static void do_peer_connections(const GC_Session *c, GC_Chat *chat, void *userda
         }
 
         gcc_resend_packets(chat, gconn);
+
+        if (gconn->needs_peer_exchange && chat->connection_state == CS_CONNECTED) {
+            gconn->needs_peer_exchange = false;
+
+            if (!send_gc_peer_exchange(chat, gconn)) {
+                LOGGER_WARNING(chat->log, "Failed to send peer exchange to a peer that accepted us");
+            }
+        }
 
         if (gconn->tcp_relays_count > 0 &&
                 mono_time_is_timeout(chat->mono_time, gconn->last_sent_tcp_relays_time, GC_TCP_RELAY_SEND_INTERVAL)) {
@@ -35714,10 +35907,6 @@ void do_gc(GC_Session *c, void *userdata)
                                  GC_HEALTH_RECOMPUTE_S)) {
             c->gc_overall_health = gc_compute_health(c, c->messenger->log);
             c->gc_health_last_update = mono_time_get(c->messenger->mono_time);
-        }
-
-        if (chat->flag_exit) {  // should always come last as it modifies the chats array
-            group_delete(c, chat);
         }
     }
 }
@@ -36277,13 +36466,18 @@ int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_
     return 0;
 }
 
-bool group_not_added(const GC_Session *c, const uint8_t *chat_id, uint32_t length)
+/** @brief Return true if we're connected to at least one other peer. */
+non_null()
+static bool group_has_peers(const GC_Chat *chat)
 {
-    if (length < CHAT_ID_SIZE) {
-        return false;
-    }
+    return get_gc_confirmed_numpeers(chat) > 1;
+}
 
-    return !group_exists(c, chat_id);
+bool gc_needs_invite(const GC_Session *c, const uint8_t chat_id[CHAT_ID_SIZE])
+{
+    const GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
+
+    return chat == nullptr || !group_has_peers(chat);
 }
 
 int gc_invite_friend(const GC_Session *c, GC_Chat *chat, int32_t friend_number,
@@ -36480,7 +36674,7 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
     memcpy(chat_id, data, CHAT_ID_SIZE);
     memcpy(invite_chat_pk, data + CHAT_ID_SIZE, ENC_PUBLIC_KEY_SIZE);
 
-    const GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
+    GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
 
     if (chat == nullptr) {
         return -2;
@@ -36519,6 +36713,9 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
         LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
         return -5;
     }
+
+    // If this doesn't work, we try again later.
+    add_gc_saved_peers(chat, gconn);
 
     gconn->pending_handshake_type = HS_INVITE_REQUEST;
 
@@ -36611,6 +36808,53 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
     return send_gc_invite_confirmed_packet(m, chat, friend_number, out_data, len);
 }
 
+/** @brief Add the friend who invited us as a peer.
+ *
+ * @retval true on success.
+ */
+non_null()
+static bool add_inviter(GC_Chat *chat, int32_t friend_number, const uint8_t *invite_chat_pk)
+{
+    const int peer_number = peer_add(chat, nullptr, invite_chat_pk);
+
+    if (peer_number < 0) {
+        return false;
+    }
+
+    GC_Connection *gconn = get_gc_connection(chat, peer_number);
+    assert(gconn != nullptr);
+
+    // Remember the friend so do_handshakes can get their IP address before they answer.
+    gconn->friend_number = friend_number;
+    chat->join_type = HJ_PRIVATE;
+
+    return true;
+}
+
+/** @brief Accept an invite to a group that we're in, but not connected to.
+ *
+ * @return the same as `gc_accept_invite`.
+ */
+non_null(1, 2, 4) nullable(5)
+static int accept_invite_again(GC_Session *c, GC_Chat *chat, int32_t friend_number, const uint8_t *invite_chat_pk,
+                               const uint8_t *passwd, uint16_t passwd_len)
+{
+    if (send_gc_invite_accepted_packet(c->messenger, chat, friend_number) != 0) {
+        return -7;
+    }
+
+    if (gc_rejoin_group(c, chat, passwd, passwd_len) != 0) {
+        return -2;
+    }
+
+    // We may still have the inviter from the last time we tried.
+    for (uint32_t i = chat->numpeers; i > 1; --i) {
+        peer_delete(c, chat, i - 1, nullptr);
+    }
+
+    return add_inviter(chat, friend_number, invite_chat_pk) ? chat->group_number : -2;
+}
+
 int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, uint16_t length, const uint8_t *nick,
                      size_t nick_length, const uint8_t *passwd, uint16_t passwd_len)
 {
@@ -36634,15 +36878,18 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
     const uint8_t *invite_chat_pk = data + CHAT_ID_SIZE;
 
     // Another invite to a group we're in doesn't make a second copy of it.
-    const GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+    GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
 
     if (existing_group != nullptr) {
-        return existing_group->group_number;
+        return group_has_peers(existing_group)
+               ? existing_group->group_number
+               : accept_invite_again(c, existing_group, friend_number, invite_chat_pk, passwd, passwd_len);
     }
 
     delete_left_group(c, chat_id);
 
-    const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
+    // Don't announce the group in the DHT before we know that it's public.
+    const int group_number = create_new_group(c, nick, nick_length, false, GI_PRIVATE);
 
     if (group_number == -1) {
         return -2;
@@ -36666,14 +36913,10 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
         }
     }
 
-    const int peer_id = peer_add(chat, nullptr, invite_chat_pk);
-
-    if (peer_id < 0) {
+    if (!add_inviter(chat, friend_number, invite_chat_pk)) {
         group_delete(c, chat);
         return -2;
     }
-
-    chat->join_type = HJ_PRIVATE;
 
     if (send_gc_invite_accepted_packet(c->messenger, chat, friend_number) != 0) {
         group_delete(c, chat);
@@ -36768,12 +37011,7 @@ static void group_delete(GC_Session *c, GC_Chat *chat)
 
 int gc_group_exit(GC_Session *c, GC_Chat *chat, const uint8_t *message, uint16_t length)
 {
-    if (!group_can_handle_packets(chat)) {
-        chat->flag_exit = true;
-        return 0;
-    }
-
-    const int ret = send_gc_self_exit(chat, message, length);
+    const int ret = group_can_handle_packets(chat) ? send_gc_self_exit(chat, message, length) : 0;
 
     // Peers see us quit when the exit message arrives. Keep the group until it's acked.
     chat->connection_state = CS_LEAVING;
@@ -36817,16 +37055,9 @@ void kill_dht_groupchats(GC_Session *c)
     free(c);
 }
 
-/** @brief Return true if the chat is a group we're in, not an empty entry or a group we left. */
-non_null()
-static bool group_is_present(const GC_Chat *chat)
-{
-    return chat->connection_state != CS_NONE && chat->connection_state != CS_LEAVING;
-}
-
 bool gc_group_is_valid(const GC_Chat *chat)
 {
-    return group_is_present(chat) && chat->shared_state.version > 0;
+    return chat->connection_state != CS_NONE && chat->connection_state != CS_LEAVING;
 }
 
 /** Return true if `group_number` designates an active group in session `c`. */
@@ -36840,7 +37071,7 @@ static bool group_number_valid(const GC_Session *c, int group_number)
         return false;
     }
 
-    return group_is_present(&c->chats[group_number]);
+    return gc_group_is_valid(&c->chats[group_number]);
 }
 
 uint32_t gc_count_groups(const GC_Session *c)
@@ -36875,7 +37106,7 @@ uint32_t copy_grouplist(const GC_Session *c, uint32_t *out_list, uint32_t list_s
             break;  /* Abandon ship */
         }
 
-        if (group_is_present(&c->chats[i])) {
+        if (gc_group_is_valid(&c->chats[i])) {
             out_list[ret] = i;
             ++ret;
         }
@@ -36971,7 +37202,7 @@ GC_Chat *gc_get_group_by_public_key(const GC_Session *c, const uint8_t *public_k
     for (uint32_t i = 0; i < c->chats_index; ++i) {
         GC_Chat *chat = &c->chats[i];
 
-        if (!group_is_present(chat)) {
+        if (!gc_group_is_valid(chat)) {
             continue;
         }
 
@@ -36981,24 +37212,6 @@ GC_Chat *gc_get_group_by_public_key(const GC_Session *c, const uint8_t *public_k
     }
 
     return nullptr;
-}
-
-/** Return True if chat_id exists in the session chat array */
-static bool group_exists(const GC_Session *c, const uint8_t *chat_id)
-{
-    for (uint32_t i = 0; i < c->chats_index; ++i) {
-        const GC_Chat *chat = &c->chats[i];
-
-        if (!group_is_present(chat)) {
-            continue;
-        }
-
-        if (memcmp(get_chat_id(chat->chat_public_key), chat_id, CHAT_ID_SIZE) == 0) {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 /** Creates a new 32-byte session encryption keypair and puts the results in `public_key` and `secret_key`. */
@@ -37354,6 +37567,39 @@ static void clear_array_entry(GC_Message_Array_Entry *const array_entry)
     };
 }
 
+nullable(1)
+static void clear_array(GC_Message_Array_Entry *array)
+{
+    if (array == nullptr) {
+        return;
+    }
+
+    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i) {
+        clear_array_entry(&array[i]);
+    }
+}
+
+/** @brief Allocates a message array, unless we already have it.
+ *
+ * Return true on success.
+ */
+non_null()
+static bool ensure_array(GC_Message_Array_Entry **array)
+{
+    if (*array != nullptr) {
+        return true;
+    }
+
+    GC_Message_Array_Entry *new_array = (GC_Message_Array_Entry *)calloc(GCC_BUFFER_SIZE, sizeof(GC_Message_Array_Entry));
+
+    if (new_array == nullptr) {
+        return false;
+    }
+
+    *array = new_array;
+    return true;
+}
+
 /**
  * Clears every send array message from queue starting at the index designated by
  * `start_id` and ending at `end_id`, and sets the send_message_id for `gconn`
@@ -37384,10 +37630,7 @@ void gcc_set_send_message_id(GC_Connection *gconn, uint64_t id)
      * still in the send array belong to the old session: drop them, or
      * their old entries would block the reused ids and sending would stall.
      */
-    for (uint16_t i = 0; i < GCC_BUFFER_SIZE; ++i)
-    {
-        clear_array_entry(&gconn->send_array[i]);
-    }
+    clear_array(gconn->send_array);
 
     gconn->send_message_id = id;
     gconn->send_array_start = id % GCC_BUFFER_SIZE;
@@ -37442,6 +37685,11 @@ static bool add_to_send_array(const Logger *log, const Mono_Time *mono_time, GC_
     /* check if send_array is full */
     if ((gconn->send_message_id % GCC_BUFFER_SIZE) == (gconn->send_array_start + GCC_BUFFER_SIZE - 1) % GCC_BUFFER_SIZE) {
         LOGGER_DEBUG(log, "Send array overflow");
+        return false;
+    }
+
+    if (!ensure_array(&gconn->send_array)) {
+        LOGGER_ERROR(log, "Failed to allocate memory for send array");
         return false;
     }
 
@@ -37544,6 +37792,10 @@ bool gcc_send_lossless_packet_fragments(const GC_Chat *chat, GC_Connection *gcon
 
 bool gcc_handle_ack(const Logger *log, GC_Connection *gconn, uint64_t message_id)
 {
+    if (gconn->send_array == nullptr) {
+        return true;
+    }
+
     uint16_t idx = gcc_get_array_index(message_id);
     GC_Message_Array_Entry *array_entry = &gconn->send_array[idx];
 
@@ -37647,6 +37899,11 @@ static bool store_in_recv_array(const Logger *log, const Mono_Time *mono_time, G
                                 const uint8_t *data,
                                 uint16_t length, uint8_t packet_type, uint64_t message_id)
 {
+    if (!ensure_array(&gconn->recv_array)) {
+        LOGGER_ERROR(log, "Failed to allocate memory for receive array");
+        return false;
+    }
+
     const uint16_t idx = gcc_get_array_index(message_id);
     GC_Message_Array_Entry *ary_entry = &gconn->recv_array[idx];
 
@@ -37677,6 +37934,10 @@ static bool store_in_recv_array(const Logger *log, const Mono_Time *mono_time, G
 non_null(1, 3) nullable(2)
 static uint16_t reassemble_packet(const Logger *log, GC_Connection *gconn, uint8_t **payload, uint64_t message_id)
 {
+    if (gconn->recv_array == nullptr) {
+        return 0;
+    }
+
     uint16_t end_idx = gcc_get_array_index(message_id - 1);
     uint16_t start_idx = end_idx;
     uint16_t packet_length = 0;
@@ -37798,10 +38059,12 @@ int gcc_handle_received_message(const Logger *log, const Mono_Time *mono_time, G
     }
 
     /* A copy may wait in the array from when this message came out of order. */
-    GC_Message_Array_Entry *const copy = &gconn->recv_array[gcc_get_array_index(message_id)];
+    if (gconn->recv_array != nullptr) {
+        GC_Message_Array_Entry *const copy = &gconn->recv_array[gcc_get_array_index(message_id)];
 
-    if (!array_entry_is_empty(copy) && copy->message_id == message_id) {
-        clear_array_entry(copy);
+        if (!array_entry_is_empty(copy) && copy->message_id == message_id) {
+            clear_array_entry(copy);
+        }
     }
 
     gcc_set_recv_message_id(gconn, gconn->received_message_id + 1);
@@ -37855,6 +38118,10 @@ void gcc_check_recv_array(const GC_Session *c, GC_Chat *chat, GC_Connection *gco
         return;
     }
 
+    if (gconn->recv_array == nullptr) {
+        return;
+    }
+
     const uint64_t message_id = gconn->received_message_id + 1;
     GC_Message_Array_Entry *const array_entry = &gconn->recv_array[gcc_get_array_index(message_id)];
 
@@ -37873,6 +38140,10 @@ void gcc_check_recv_array(const GC_Session *c, GC_Chat *chat, GC_Connection *gco
 
 void gcc_resend_packets(const GC_Chat *chat, GC_Connection *gconn)
 {
+    if (gconn->send_array == nullptr) {
+        return;
+    }
+
     const uint64_t tm = mono_time_get(chat->mono_time);
     const uint16_t start = gconn->send_array_start;
     const uint16_t end = gconn->send_message_id % GCC_BUFFER_SIZE;
@@ -37971,11 +38242,15 @@ bool gcc_encrypt_and_send_lossless_packet(const GC_Chat *chat, GC_Connection *gc
 
 bool gcc_make_session_shared_key(GC_Connection *gconn, const uint8_t *sender_pk)
 {
+    gconn->has_old_shared_key = false;
+    gconn->has_new_shared_key = false;
+
     if (encrypt_precompute(sender_pk, gconn->session_secret_key, gconn->session_shared_key) != 0) {
         return false;
     }
 
     memcpy(gconn->peer_session_public_key, sender_pk, ENC_PUBLIC_KEY_SIZE);
+    gconn->has_shared_key = true;
     return true;
 }
 
@@ -38018,10 +38293,8 @@ void gcc_mark_for_deletion(GC_Connection *gconn, TCP_Connections *tcp_conn, Grou
 
 void gcc_peer_cleanup(GC_Connection *gconn)
 {
-    for (size_t i = 0; i < GCC_BUFFER_SIZE; ++i) {
-        free(gconn->send_array[i].data);
-        free(gconn->recv_array[i].data);
-    }
+    clear_array(gconn->send_array);
+    clear_array(gconn->recv_array);
 
     free(gconn->recv_array);
     free(gconn->send_array);
@@ -38433,16 +38706,8 @@ int sanctions_list_unpack(Mod_Sanction *sanctions, Mod_Sanction_Creds *creds, ui
         ++num;
     }
 
-    if (length <= len_processed || length - len_processed < MOD_SANCTIONS_CREDS_SIZE) {
-        if (length != len_processed) {
-            return -1;
-        }
-
-        if (processed_data_len != nullptr) {
-            *processed_data_len = len_processed;
-        }
-
-        return num;
+    if (length - len_processed < MOD_SANCTIONS_CREDS_SIZE) {
+        return -1;
     }
 
     const uint16_t creds_len = sanctions_creds_unpack(creds, data + len_processed);
@@ -43284,7 +43549,7 @@ static int m_handle_packet(void *object, int i, const uint8_t *temp, uint16_t le
             const uint32_t join_data_len = data_length - 2;
 
             if (m->group_invite != nullptr && data[1] == GROUP_INVITE && data_length != 2 + GC_JOIN_DATA_LENGTH) {
-                if (group_not_added(m->group_handler, join_data, join_data_len)) {
+                if (gc_needs_invite(m->group_handler, join_data)) {
                     m->group_invite(m, i, join_data, GC_JOIN_DATA_LENGTH,
                                     join_data + GC_JOIN_DATA_LENGTH, join_data_len - GC_JOIN_DATA_LENGTH, userdata);
                 }
@@ -45727,13 +45992,7 @@ static int add_ip_port_connection(Net_Crypto *c, int crypt_connection_id, const 
     return -1;
 }
 
-/** @brief Return the IP_Port that should be used to send packets to the other peer.
- *
- * @retval IP_Port with family 0 on failure.
- * @return IP_Port on success.
- */
-non_null()
-static IP_Port return_ip_port_connection(const Net_Crypto *c, int crypt_connection_id)
+IP_Port crypto_connection_ip_port(const Net_Crypto *c, int crypt_connection_id)
 {
     const IP_Port empty = {{{0}}};
 
@@ -45802,7 +46061,7 @@ static int send_packet_to(Net_Crypto *c, int crypt_connection_id, const uint8_t 
 
     bool direct_send_attempt = false;
 
-    IP_Port ip_port = return_ip_port_connection(c, crypt_connection_id);
+    IP_Port ip_port = crypto_connection_ip_port(c, crypt_connection_id);
 
     // TODO(irungentoo): on bad networks, direct connections might not last indefinitely.
     if (!net_family_is_unspec(ip_port.ip.family)) {
@@ -47493,7 +47752,7 @@ void copy_friend_ip_port(Net_Crypto *c, const int crypt_conn_id, char *report_st
     char *p = report_string;
 
     if (direct_connected) {
-        const IP_Port conn_ip_port = return_ip_port_connection(c, crypt_conn_id);
+        const IP_Port conn_ip_port = crypto_connection_ip_port(c, crypt_conn_id);
 
         if (!net_family_is_unspec(conn_ip_port.ip.family)) {
             if (net_family_is_ipv4(conn_ip_port.ip.family)) {
@@ -47597,7 +47856,7 @@ char *copy_all_udp_connections(Net_Crypto *c, char *connections_report_string, u
         }
 
         // HINT: we have an established UDP connection
-        const IP_Port conn_ip_port = return_ip_port_connection(c, i);
+        const IP_Port conn_ip_port = crypto_connection_ip_port(c, i);
         if (!net_family_is_unspec(conn_ip_port.ip.family)) {
             if (net_family_is_ipv4(conn_ip_port.ip.family)) {
                 char ipv4[20];
@@ -59352,6 +59611,18 @@ static void move_secure_connection(TCP_Secure_Connection *con_new, TCP_Secure_Co
     crypto_memzero(con_old, sizeof(TCP_Secure_Connection));
 }
 
+/** Kill a TCP_Secure_Connection */
+non_null()
+static void kill_TCP_secure_connection(TCP_Secure_Connection *con)
+{
+    if (con->status == TCP_STATUS_NO_STATUS) {
+        return;
+    }
+
+    kill_sock(con->con.ns, con->con.sock);
+    wipe_secure_connection(con);
+}
+
 non_null()
 static void free_accepted_connection_array(TCP_Server *tcp_server)
 {
@@ -59360,7 +59631,7 @@ static void free_accepted_connection_array(TCP_Server *tcp_server)
     }
 
     for (uint32_t i = 0; i < tcp_server->size_accepted_connections; ++i) {
-        wipe_secure_connection(&tcp_server->accepted_connection_array[i]);
+        kill_TCP_secure_connection(&tcp_server->accepted_connection_array[i]);
     }
 
     free(tcp_server->accepted_connection_array);
@@ -59466,14 +59737,6 @@ static int del_accepted(TCP_Server *tcp_server, int index)
     }
 
     return 0;
-}
-
-/** Kill a TCP_Secure_Connection */
-non_null()
-static void kill_TCP_secure_connection(TCP_Secure_Connection *con)
-{
-    kill_sock(con->con.ns, con->con.sock);
-    wipe_secure_connection(con);
 }
 
 non_null()
@@ -60658,8 +60921,8 @@ void kill_TCP_server(TCP_Server *tcp_server)
 #endif
 
     for (uint32_t i = 0; i < MAX_INCOMING_CONNECTIONS; ++i) {
-        wipe_secure_connection(&tcp_server->incoming_connection_queue[i]);
-        wipe_secure_connection(&tcp_server->unconfirmed_connection_queue[i]);
+        kill_TCP_secure_connection(&tcp_server->incoming_connection_queue[i]);
+        kill_TCP_secure_connection(&tcp_server->unconfirmed_connection_queue[i]);
     }
 
     free_accepted_connection_array(tcp_server);
@@ -62075,6 +62338,15 @@ static int32_t resolve_bootstrap_node(Tox *tox, const char *host, uint16_t port,
 
     if (port == 0) {
         SET_ERROR_PARAMETER(error, TOX_ERR_BOOTSTRAP_BAD_PORT);
+        return -1;
+    }
+
+    // Lookups don't go through the proxy, and the DNS server would see them.
+    IP parsed_ip;
+
+    if (tox->m->options.proxy_info.proxy_type != TCP_PROXY_NONE && !addr_parse_ip(host, &parsed_ip)) {
+        LOGGER_DEBUG(tox->m->log, "not looking up bootstrap node '%s': a proxy is set", host);
+        SET_ERROR_PARAMETER(error, TOX_ERR_BOOTSTRAP_BAD_HOST);
         return -1;
     }
 
