@@ -99,6 +99,7 @@ typedef struct GC_Connection {
     uint8_t     session_public_key[ENC_PUBLIC_KEY_SIZE];   /* self session public key for this peer */
     uint8_t     session_secret_key[ENC_SECRET_KEY_SIZE];   /* self session secret key for this peer */
     uint8_t     session_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* made with our session sk and peer's session pk */
+    uint8_t     session_other_shared_key[CRYPTO_SHARED_KEY_SIZE];  /* the old or new shared key during a key rotation */
     uint8_t     peer_session_public_key[ENC_PUBLIC_KEY_SIZE];  /* peer's session pk the shared key is made with */
     bool        has_shared_key;  /* true once the shared key is made; until then it's all zeros */
 
@@ -138,6 +139,8 @@ typedef struct GC_Connection {
 
     uint64_t    last_key_rotation;  /* the last time we rotated session keys for this peer */
     bool        pending_key_rotation_request;
+    bool        has_old_shared_key;  /* true if the peer may still use the old key, which is in `session_other_shared_key` */
+    bool        has_new_shared_key;  /* true if we use the key in `session_other_shared_key` once the peer does */
 
     bool        pending_delete;  /* true if this peer has been marked for deletion */
     bool        delete_this_iteration;  /* true if this peer should be deleted this do_gc() iteration*/
