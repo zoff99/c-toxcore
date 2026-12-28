@@ -1499,6 +1499,46 @@ static bool sign_gc_shared_state(GC_Chat *chat)
     return true;
 }
 
+/** @brief Decrypts a packet from a peer.
+ *
+ * During a key rotation, we accept packets with both keys until the peer uses the new one.
+ *
+ * Return length of decrypted data on success.
+ * Return -1 on failure.
+ */
+non_null()
+static int decrypt_group_packet(GC_Connection *gconn, const uint8_t *packet, uint16_t length, uint8_t *plain)
+{
+    const uint8_t *const encrypted = packet + CRYPTO_NONCE_SIZE;
+    const uint16_t encrypted_len = length - CRYPTO_NONCE_SIZE;
+
+    int plain_len = decrypt_data_symmetric(gconn->session_shared_key, packet, encrypted, encrypted_len, plain);
+
+    if (plain_len >= 0) {
+        if (gconn->has_old_shared_key) {
+            crypto_memzero(gconn->session_other_shared_key, sizeof(gconn->session_other_shared_key));
+            gconn->has_old_shared_key = false;
+        }
+
+        return plain_len;
+    }
+
+    if (!gconn->has_old_shared_key && !gconn->has_new_shared_key) {
+        return plain_len;
+    }
+
+    plain_len = decrypt_data_symmetric(gconn->session_other_shared_key, packet, encrypted, encrypted_len, plain);
+
+    // The peer uses the new key now, so we can too.
+    if (plain_len >= 0 && gconn->has_new_shared_key) {
+        memcpy(gconn->session_shared_key, gconn->session_other_shared_key, sizeof(gconn->session_shared_key));
+        crypto_memzero(gconn->session_other_shared_key, sizeof(gconn->session_other_shared_key));
+        gconn->has_new_shared_key = false;
+    }
+
+    return plain_len;
+}
+
 /** @brief Decrypts data using the shared key associated with `gconn`.
  *
  * The packet payload should begin with a nonce.
@@ -1511,7 +1551,7 @@ static bool sign_gc_shared_state(GC_Chat *chat)
  * Return -3 if plaintext payload length is invalid.
  */
 non_null(1, 2, 3, 5, 6) nullable(4)
-static int group_packet_unwrap(const Logger *log, const GC_Connection *gconn, uint8_t *data, uint64_t *message_id,
+static int group_packet_unwrap(const Logger *log, GC_Connection *gconn, uint8_t *data, uint64_t *message_id,
                                uint8_t *packet_type, const uint8_t *packet, uint16_t length)
 {
     if (length <= CRYPTO_NONCE_SIZE) {
@@ -1531,8 +1571,7 @@ static int group_packet_unwrap(const Logger *log, const GC_Connection *gconn, ui
         return -1;
     }
 
-    int plain_len = decrypt_data_symmetric(gconn->session_shared_key, packet, packet + CRYPTO_NONCE_SIZE,
-                                           length - CRYPTO_NONCE_SIZE, plain);
+    int plain_len = decrypt_group_packet(gconn, packet, length, plain);
 
     if (plain_len <= 0) {
         free(plain);
@@ -4040,12 +4079,7 @@ static bool send_peer_key_rotation_request(const GC_Chat *chat, GC_Connection *g
     // Only the peer closest to the chat_id sends requests. This is to prevent both peers from sending
     // requests at the same time and ending up with a different resulting shared key
     if (!gconn->self_is_closer) {
-        // if this peer hasn't sent us a rotation request in a reasonable timeframe we drop their connection
-        if (mono_time_is_timeout(chat->mono_time, gconn->last_key_rotation, GC_KEY_ROTATION_TIMEOUT + GC_PING_TIMEOUT)) {
-            gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_TIMEOUT, nullptr, 0);
-        }
-
-        return true;
+        return false;
     }
 
     uint8_t packet[1 + ENC_PUBLIC_KEY_SIZE];
@@ -4349,12 +4383,15 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
             return 0;
         }
 
+        memcpy(gconn->session_other_shared_key, gconn->session_shared_key, CRYPTO_SHARED_KEY_SIZE);
+
         // now that we have response we can compute our new shared key and begin using it
         if (!gcc_make_session_shared_key(gconn, sender_public_session_key)) {
             LOGGER_WARNING(chat->log, "failed generating session shared key with peer %u", gconn->public_key_hash);
             return -2;
         }
 
+        gconn->has_old_shared_key = true;
         gconn->pending_key_rotation_request = false;
 
         return 0;
@@ -4365,45 +4402,25 @@ static int handle_gc_key_exchange(const GC_Chat *chat, GC_Connection *gconn, con
         return 0;
     }
 
-    uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
-    uint8_t new_session_pk[ENC_PUBLIC_KEY_SIZE];
-    uint8_t new_session_sk[ENC_SECRET_KEY_SIZE];
-    uint8_t new_session_shared_key[CRYPTO_SHARED_KEY_SIZE];
-
-    net_pack_bool(&response[0], true);
-
-    crypto_memlock(new_session_sk, sizeof(new_session_sk));
-
-    create_gc_session_keypair(chat->log, chat->rng, new_session_pk, new_session_sk);
+    create_gc_session_keypair(chat->log, chat->rng, gconn->session_public_key, gconn->session_secret_key);
 
     // equivalent to gcc_make_session_shared_key()
-    if (encrypt_precompute(sender_public_session_key, new_session_sk, new_session_shared_key) != 0) {
-        crypto_memzero(new_session_sk, sizeof(new_session_sk));
-        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
+    if (encrypt_precompute(sender_public_session_key, gconn->session_secret_key, gconn->session_other_shared_key) != 0) {
         return -2;
     }
 
-    memcpy(response + 1, new_session_pk, ENC_PUBLIC_KEY_SIZE);
+    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
+
+    uint8_t response[1 + ENC_PUBLIC_KEY_SIZE];
+    net_pack_bool(&response[0], true);
+    memcpy(response + 1, gconn->session_public_key, ENC_PUBLIC_KEY_SIZE);
 
     if (!send_lossless_group_packet(chat, gconn, response, sizeof(response), GP_KEY_ROTATION)) {
-        // Don't really care about zeroing the secret key here, because we failed, but
-        // we're doing it anyway for symmetry with the memzero+munlock below, where we
-        // really do care about it.
-        crypto_memzero(new_session_sk, sizeof(new_session_sk));
-        crypto_memunlock(new_session_sk, sizeof(new_session_sk));
         return -3;
     }
 
-    // save new keys AFTER sending response packet with old key
-    memcpy(gconn->session_public_key, new_session_pk, sizeof(gconn->session_public_key));
-    memcpy(gconn->session_secret_key, new_session_sk, sizeof(gconn->session_secret_key));
-    memcpy(gconn->session_shared_key, new_session_shared_key, sizeof(gconn->session_shared_key));
-    memcpy(gconn->peer_session_public_key, sender_public_session_key, ENC_PUBLIC_KEY_SIZE);
-
-    crypto_memzero(new_session_sk, sizeof(new_session_sk));
-    crypto_memunlock(new_session_sk, sizeof(new_session_sk));
-    crypto_memzero(new_session_shared_key, sizeof(new_session_shared_key));
-
+    // We keep using the old key until the peer has our response, as it can get lost.
+    gconn->has_new_shared_key = true;
     gconn->last_key_rotation = mono_time_get(chat->mono_time);
 
     return 0;
