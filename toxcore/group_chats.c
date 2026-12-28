@@ -169,7 +169,6 @@ non_null() static bool group_number_valid(const GC_Session *c, int group_number)
 non_null() static int peer_update(const GC_Chat *chat, const GC_Peer *peer, uint32_t peer_number);
 non_null() static void group_delete(GC_Session *c, GC_Chat *chat);
 non_null() static void group_cleanup(GC_Session *c, GC_Chat *chat);
-non_null() static bool group_exists(const GC_Session *c, const uint8_t *chat_id);
 non_null() static void add_tcp_relays_to_chat(const GC_Session *c, GC_Chat *chat);
 non_null(1, 2) nullable(4)
 static bool peer_delete(const GC_Session *c, GC_Chat *chat, uint32_t peer_number, void *userdata);
@@ -6387,7 +6386,8 @@ static int handle_gc_handshake_request(GC_Chat *chat, const IP_Port *ipp, const 
 
     set_sig_pk(gconn->addr.public_key, public_sig_key);
 
-    if (join_type == HJ_PUBLIC && !is_public_chat(chat)) {
+    // Before our first sync, we don't know whether the group is public.
+    if (join_type == HJ_PUBLIC && !is_public_chat(chat) && chat->shared_state.version > 0) {
         LOGGER_DEBUG(chat->log, "Ignoring invalid invite request");
         gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
         return -1;
@@ -8477,13 +8477,18 @@ int gc_rejoin_group(GC_Session *c, GC_Chat *chat, const uint8_t *passwd, uint16_
     return 0;
 }
 
-bool group_not_added(const GC_Session *c, const uint8_t *chat_id, uint32_t length)
+/** @brief Return true if we're connected to at least one other peer. */
+non_null()
+static bool group_has_peers(const GC_Chat *chat)
 {
-    if (length < CHAT_ID_SIZE) {
-        return false;
-    }
+    return get_gc_confirmed_numpeers(chat) > 1;
+}
 
-    return !group_exists(c, chat_id);
+bool gc_needs_invite(const GC_Session *c, const uint8_t chat_id[CHAT_ID_SIZE])
+{
+    const GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
+
+    return chat == nullptr || !group_has_peers(chat);
 }
 
 int gc_invite_friend(const GC_Session *c, GC_Chat *chat, int32_t friend_number,
@@ -8680,7 +8685,7 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
     memcpy(chat_id, data, CHAT_ID_SIZE);
     memcpy(invite_chat_pk, data + CHAT_ID_SIZE, ENC_PUBLIC_KEY_SIZE);
 
-    const GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
+    GC_Chat *chat = gc_get_group_by_public_key(c, chat_id);
 
     if (chat == nullptr) {
         return -2;
@@ -8719,6 +8724,9 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
         LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
         return -5;
     }
+
+    // If this doesn't work, we try again later.
+    add_gc_saved_peers(chat, gconn);
 
     gconn->pending_handshake_type = HS_INVITE_REQUEST;
 
@@ -8811,6 +8819,53 @@ bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, co
     return send_gc_invite_confirmed_packet(m, chat, friend_number, out_data, len);
 }
 
+/** @brief Add the friend who invited us as a peer.
+ *
+ * @retval true on success.
+ */
+non_null()
+static bool add_inviter(GC_Chat *chat, int32_t friend_number, const uint8_t *invite_chat_pk)
+{
+    const int peer_number = peer_add(chat, nullptr, invite_chat_pk);
+
+    if (peer_number < 0) {
+        return false;
+    }
+
+    GC_Connection *gconn = get_gc_connection(chat, peer_number);
+    assert(gconn != nullptr);
+
+    // Remember the friend so do_handshakes can get their IP address before they answer.
+    gconn->friend_number = friend_number;
+    chat->join_type = HJ_PRIVATE;
+
+    return true;
+}
+
+/** @brief Accept an invite to a group that we're in, but not connected to.
+ *
+ * @return the same as `gc_accept_invite`.
+ */
+non_null(1, 2, 4) nullable(5)
+static int accept_invite_again(GC_Session *c, GC_Chat *chat, int32_t friend_number, const uint8_t *invite_chat_pk,
+                               const uint8_t *passwd, uint16_t passwd_len)
+{
+    if (send_gc_invite_accepted_packet(c->messenger, chat, friend_number) != 0) {
+        return -7;
+    }
+
+    if (gc_rejoin_group(c, chat, passwd, passwd_len) != 0) {
+        return -2;
+    }
+
+    // We may still have the inviter from the last time we tried.
+    for (uint32_t i = chat->numpeers; i > 1; --i) {
+        peer_delete(c, chat, i - 1, nullptr);
+    }
+
+    return add_inviter(chat, friend_number, invite_chat_pk) ? chat->group_number : -2;
+}
+
 int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, uint16_t length, const uint8_t *nick,
                      size_t nick_length, const uint8_t *passwd, uint16_t passwd_len)
 {
@@ -8834,15 +8889,18 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
     const uint8_t *invite_chat_pk = data + CHAT_ID_SIZE;
 
     // Another invite to a group we're in doesn't make a second copy of it.
-    const GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
+    GC_Chat *existing_group = gc_get_group_by_public_key(c, chat_id);
 
     if (existing_group != nullptr) {
-        return existing_group->group_number;
+        return group_has_peers(existing_group)
+               ? existing_group->group_number
+               : accept_invite_again(c, existing_group, friend_number, invite_chat_pk, passwd, passwd_len);
     }
 
     delete_left_group(c, chat_id);
 
-    const int group_number = create_new_group(c, nick, nick_length, false, GI_PUBLIC);
+    // Don't announce the group in the DHT before we know that it's public.
+    const int group_number = create_new_group(c, nick, nick_length, false, GI_PRIVATE);
 
     if (group_number == -1) {
         return -2;
@@ -8866,14 +8924,10 @@ int gc_accept_invite(GC_Session *c, int32_t friend_number, const uint8_t *data, 
         }
     }
 
-    const int peer_id = peer_add(chat, nullptr, invite_chat_pk);
-
-    if (peer_id < 0) {
+    if (!add_inviter(chat, friend_number, invite_chat_pk)) {
         group_delete(c, chat);
         return -2;
     }
-
-    chat->join_type = HJ_PRIVATE;
 
     if (send_gc_invite_accepted_packet(c->messenger, chat, friend_number) != 0) {
         group_delete(c, chat);
@@ -9012,16 +9066,9 @@ void kill_dht_groupchats(GC_Session *c)
     free(c);
 }
 
-/** @brief Return true if the chat is a group we're in, not an empty entry or a group we left. */
-non_null()
-static bool group_is_present(const GC_Chat *chat)
-{
-    return chat->connection_state != CS_NONE && chat->connection_state != CS_LEAVING;
-}
-
 bool gc_group_is_valid(const GC_Chat *chat)
 {
-    return group_is_present(chat) && chat->shared_state.version > 0;
+    return chat->connection_state != CS_NONE && chat->connection_state != CS_LEAVING;
 }
 
 /** Return true if `group_number` designates an active group in session `c`. */
@@ -9035,7 +9082,7 @@ static bool group_number_valid(const GC_Session *c, int group_number)
         return false;
     }
 
-    return group_is_present(&c->chats[group_number]);
+    return gc_group_is_valid(&c->chats[group_number]);
 }
 
 uint32_t gc_count_groups(const GC_Session *c)
@@ -9070,7 +9117,7 @@ uint32_t copy_grouplist(const GC_Session *c, uint32_t *out_list, uint32_t list_s
             break;  /* Abandon ship */
         }
 
-        if (group_is_present(&c->chats[i])) {
+        if (gc_group_is_valid(&c->chats[i])) {
             out_list[ret] = i;
             ++ret;
         }
@@ -9166,7 +9213,7 @@ GC_Chat *gc_get_group_by_public_key(const GC_Session *c, const uint8_t *public_k
     for (uint32_t i = 0; i < c->chats_index; ++i) {
         GC_Chat *chat = &c->chats[i];
 
-        if (!group_is_present(chat)) {
+        if (!gc_group_is_valid(chat)) {
             continue;
         }
 
@@ -9176,24 +9223,6 @@ GC_Chat *gc_get_group_by_public_key(const GC_Session *c, const uint8_t *public_k
     }
 
     return nullptr;
-}
-
-/** Return True if chat_id exists in the session chat array */
-static bool group_exists(const GC_Session *c, const uint8_t *chat_id)
-{
-    for (uint32_t i = 0; i < c->chats_index; ++i) {
-        const GC_Chat *chat = &c->chats[i];
-
-        if (!group_is_present(chat)) {
-            continue;
-        }
-
-        if (memcmp(get_chat_id(chat->chat_public_key), chat_id, CHAT_ID_SIZE) == 0) {
-            return true;
-        }
-    }
-
-    return false;
 }
 
 /** Creates a new 32-byte session encryption keypair and puts the results in `public_key` and `secret_key`. */

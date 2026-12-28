@@ -750,11 +750,9 @@ int gc_invite_friend(const GC_Session *c, GC_Chat *chat, int32_t friend_number,
 non_null(1, 2) nullable(3)
 int gc_group_exit(GC_Session *c, GC_Chat *chat, const uint8_t *message, uint16_t length);
 
-/** @brief Returns true if `chat` is a valid group chat.
+/** @brief Return true if we're in the group.
  *
- * A valid group chat constitutes an initialized chat instance with a non-zero shared state version.
- * The shared state version will be non-zero either if a peer has created the group, or if
- * they have ever successfully connected to the group.
+ * This includes groups we haven't connected to yet, but not the ones we left.
  */
 non_null()
 bool gc_group_is_valid(const GC_Chat *chat);
@@ -814,12 +812,9 @@ bool handle_gc_lossless_helper(const GC_Session *c, GC_Chat *chat, uint32_t peer
 non_null()
 bool handle_gc_invite_accepted_packet(const GC_Session *c, int friend_number, const uint8_t *data, uint16_t length);
 
-/** @brief Return true if `chat_id` is not present in our group sessions array.
- *
- * `length` must be at least CHAT_ID_SIZE bytes in length.
- */
+/** @brief Return true if we aren't in the group with `chat_id`, or aren't connected to anyone in it. */
 non_null()
-bool group_not_added(const GC_Session *c, const uint8_t *chat_id, uint32_t length);
+bool gc_needs_invite(const GC_Session *c, const uint8_t chat_id[CHAT_ID_SIZE]);
 
 /** @brief Handles an invite confirmed packet.
  *
