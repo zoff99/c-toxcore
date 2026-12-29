@@ -53,8 +53,8 @@ jobs:
       - name: compile with coverage
         run: |
           cmake -B_build -H. -GNinja \
-            -DCMAKE_C_FLAGS="--coverage -O0 -g" \
-            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
+            -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic -O0 -g" \
+            -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic -O0 -g" \
             -DENABLE_SHARED=OFF \
             -DMUST_BUILD_TOXAV=ON \
             -DNON_HERMETIC_TESTS=OFF \
@@ -78,7 +78,15 @@ jobs:
           gcovr -r .. \
             --filter ../toxcore/ --filter ../toxav/ --filter ../toxencryptsave/ \
             --exclude '.*_test\.cc?$' --exclude '.*test_util.*' \
-            -s --txt ../coverage_report.txt . 2>&1 | tail -n 3 | tee -a ../out.txt || true
+            --gcov-ignore-parse-errors=negative_hits.warn \
+            -s --txt ../coverage_report.txt . > ../gcovr_stdout.txt 2> ../gcovr_stderr.txt || true
+          tail -n 20 ../gcovr_stderr.txt
+          if grep -q -E '^(lines|functions|branches):' ../gcovr_stdout.txt ; then
+            grep -E '^(lines|functions|branches):' ../gcovr_stdout.txt | tee -a ../out.txt
+          else
+            echo "gcovr failed:" | tee -a ../out.txt
+            tail -n 3 ../gcovr_stderr.txt | cut -c1-90 | tee -a ../out.txt
+          fi
 
       - name: make image of console output
         run: |
