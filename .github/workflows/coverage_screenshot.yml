@@ -1,6 +1,6 @@
 name: coverage screenshot
 
-# Runs the auto tests and unit tests with coverage, makes an image of the
+# Runs the auto tests, unit tests and custom_tests with coverage, makes an image of the
 # real console output (test result, coverage, commit and date) and uploads it
 # to the "nightly" release. The README shows that image.
 
@@ -53,6 +53,7 @@ jobs:
       - name: compile with coverage
         run: |
           cmake -B_build -H. -GNinja \
+            -DCMAKE_INSTALL_PREFIX:PATH="$PWD/_install" \
             -DCMAKE_C_FLAGS="--coverage -fprofile-update=atomic -O0 -g" \
             -DCMAKE_CXX_FLAGS="--coverage -fprofile-update=atomic -O0 -g" \
             -DENABLE_SHARED=OFF \
@@ -62,7 +63,7 @@ jobs:
             -DUSE_IPV6=OFF \
             -DAUTOTEST=ON \
             -DBOOTSTRAP_DAEMON=OFF
-          cmake --build _build --parallel "$(nproc)"
+          cmake --build _build --parallel "$(nproc)" --target install
 
       - name: run tests for screenshot
         run: |
@@ -71,6 +72,43 @@ jobs:
           cd _build/
           ctest -j"$(nproc)" --timeout 300 --repeat until-pass:3 2>&1 | tee ../ctest_output.txt || true
           grep -E 'tests passed|Total Test time' ../ctest_output.txt | tee -a ../out.txt || true
+
+      - name: run custom tests for coverage
+        timeout-minutes: 120
+        run: |
+          # the custom tests are linked with the same coverage build of toxcore,
+          # so what they run is added to the same counters.
+          # a test that hits the timeout is killed and adds nothing.
+          export TEST_MAX_TIME=$[10*60] # 10 minutes
+          export PKG_CONFIG_PATH="$PWD"/_install/lib/pkgconfig
+          pkgs_="toxcore libavcodec libavutil x264 x265 opus vpx libsodium"
+          mkdir -p _custom_tests_build
+          all_=0 ; ok_=0 ; failed_=0 ; timeout_=0
+          for i in $(ls -1 ./custom_tests/*.c) ; do
+            echo "CCC:--------------- ""$i"" ---------------"
+            all_=$((all_ + 1))
+            rm -f _custom_tests_build/test
+            gcc --coverage -fprofile-update=atomic -O0 -g -w \
+              $(pkg-config --cflags $pkgs_) \
+              "$i" \
+              $(pkg-config --static --libs $pkgs_) -lpthread -lm \
+              -o _custom_tests_build/test || { failed_=$((failed_ + 1)) ; echo "ERR:compile: $i" ; continue ; }
+            echo "RUN:--------------- ""$i"" ---------------"
+            rc=0
+            (cd _custom_tests_build/ && timeout -v -k 1 ${TEST_MAX_TIME} ./test > ../_custom_test_output.txt 2>&1) || rc=$?
+            tail -n 5 _custom_test_output.txt
+            if [ $rc -eq 124 ]; then
+              timeout_=$((timeout_ + 1))
+              echo "TIMEOUT:------------- $i -----------------"
+            elif [ $rc -ne 0 ]; then
+              failed_=$((failed_ + 1))
+              echo "ERR:--------------- ""$i"" --------------- exit code $rc"
+            else
+              ok_=$((ok_ + 1))
+              echo "OK :*************** ""$i"" ***************"
+            fi
+          done
+          echo "custom tests: $ok_ passed, $failed_ failed, $timeout_ timeout out of $all_" | tee -a out.txt
 
       - name: get coverage
         run: |
