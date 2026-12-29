@@ -82,6 +82,11 @@ jobs:
           export TEST_MAX_TIME=$[10*60] # 10 minutes
           export PKG_CONFIG_PATH="$PWD"/_install/lib/pkgconfig
           pkgs_="toxcore libavcodec libavutil x264 x265 opus vpx libsodium"
+          # toxcore is a static library here, so the libraries it uses are named too.
+          # no "pkg-config --static": that also asks for the private libraries of
+          # the system packages (like libwebpmux for libavcodec), which are not installed.
+          reqs_=$(pkg-config --print-requires-private toxcore | cut -d" " -f1 | tr "\n" " ")
+          echo "toxcore needs: $reqs_"
           mkdir -p _custom_tests_build
           all_=0 ; ok_=0 ; failed_=0 ; timeout_=0
           for i in $(ls -1 ./custom_tests/*.c) ; do
@@ -91,7 +96,7 @@ jobs:
             gcc --coverage -fprofile-update=atomic -O0 -g -w \
               $(pkg-config --cflags $pkgs_) \
               "$i" \
-              $(pkg-config --static --libs $pkgs_) -lpthread -lm \
+              $(pkg-config --libs $pkgs_ $reqs_) -lpthread -lm -lrt \
               -o _custom_tests_build/test || { failed_=$((failed_ + 1)) ; echo "ERR:compile: $i" ; continue ; }
             echo "RUN:--------------- ""$i"" ---------------"
             rc=0
