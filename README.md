@@ -56,6 +56,18 @@ some of the subjects we are teaching here are:<br><br>
 - [x] NGC Group Persistent Peerlist (see: https://github.com/zoff99/c-toxcore/blob/zoff99/zoxcore_local_fork/ngc_ppeerlist/README.md)
 
 <br>
+
+#### Test coverage
+
+<img src="https://github.com/zoff99/c-toxcore/releases/download/nightly/coverage_01_screen.png" width="500">
+
+This image is made by the [coverage screenshot](https://github.com/zoff99/c-toxcore/actions/workflows/coverage_screenshot.yml) CI run on every push.
+It is the real console output of that run: the result of the auto tests and unit tests, and how much of
+`toxcore`, `toxav` and `toxencryptsave` they cover (lines, functions and branches, measured with gcov and gcovr).
+The last two lines are the commit that was tested and the date and time (UTC) of the run, so you can see how old the image is.
+The full report for each file is in the [nightly release](https://github.com/zoff99/c-toxcore/releases/tag/nightly) as `coverage_report.txt`.
+
+<br>
 Any use of this project's code by GitHub Copilot, past or present, is done
 without our permission.  We do not consent to GitHub's use of this project's
 code in Copilot.
