@@ -1,0 +1,123 @@
+name: coverage screenshot
+
+# Runs the auto tests and unit tests with coverage, makes an image of the
+# real console output (test result, coverage, commit and date) and uploads it
+# to the "nightly" release. The README shows that image.
+
+on:
+  push:
+    paths-ignore:
+     - 'README.md'
+  pull_request:
+    paths-ignore:
+     - 'README.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: dummy
+        default: dummy
+
+jobs:
+  coverage_screenshot:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: install deps
+        run: |
+          sudo apt-get update && \
+          sudo DEBIAN_FRONTEND=noninteractive \
+          apt-get install -y --no-install-recommends \
+          ca-certificates \
+          cmake \
+          ninja-build \
+          pkg-config \
+          gcovr \
+          libconfig-dev \
+          libgtest-dev \
+          libopus-dev \
+          libsodium-dev \
+          libvpx-dev \
+          libavutil-dev \
+          libavcodec-dev \
+          libavformat-dev \
+          libavfilter-dev \
+          libx264-dev \
+          libx265-dev \
+          fonts-freefont-otf \
+          ghostscript \
+          imagemagick
+
+      - name: compile with coverage
+        run: |
+          cmake -B_build -H. -GNinja \
+            -DCMAKE_C_FLAGS="--coverage -O0 -g" \
+            -DCMAKE_CXX_FLAGS="--coverage -O0 -g" \
+            -DENABLE_SHARED=OFF \
+            -DMUST_BUILD_TOXAV=ON \
+            -DNON_HERMETIC_TESTS=OFF \
+            -DTEST_TIMEOUT_SECONDS=300 \
+            -DUSE_IPV6=OFF \
+            -DAUTOTEST=ON \
+            -DBOOTSTRAP_DAEMON=OFF
+          cmake --build _build --parallel "$(nproc)"
+
+      - name: run tests for screenshot
+        run: |
+          echo "c-toxcore test coverage (toxcore, toxav, toxencryptsave)" > out.txt
+          echo "" >> out.txt
+          cd _build/
+          ctest -j"$(nproc)" --timeout 300 --repeat until-pass:3 2>&1 | tee ../ctest_output.txt || true
+          grep -E 'tests passed|Total Test time' ../ctest_output.txt | tee -a ../out.txt || true
+
+      - name: get coverage
+        run: |
+          cd _build/
+          gcovr -r .. \
+            --filter ../toxcore/ --filter ../toxav/ --filter ../toxencryptsave/ \
+            --exclude '.*_test\.cc?$' --exclude '.*test_util.*' \
+            -s --txt ../coverage_report.txt . 2>&1 | tail -n 3 | tee -a ../out.txt || true
+
+      - name: make image of console output
+        run: |
+          echo "" >> out.txt
+          git rev-parse --short HEAD >> out.txt
+          echo "" >> out.txt
+          date -u '+%Y-%m-%d %H:%M:%S UTC' >> out.txt
+          echo "" >> out.txt
+          cat out.txt
+          font_=/usr/share/fonts/opentype/freefont/FreeMono.otf
+          if [ ! -e "$font_" ]; then font_=$(fc-match -f '%{file}' monospace); fi
+          cat out.txt | convert -trim -border 20 -bordercolor black +repage -background black -fill '#00cc00' -font "$font_" -pointsize 14 TEXT:- coverage_01_screen.png
+
+      - name: show image file name
+        run: |
+          ls -rattl
+
+      - name: upload image and report
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage_screenshot
+          path: |
+            coverage_01_screen*.png
+            coverage_report.txt
+            ctest_output.txt
+
+      - name: Move nightly tag to head for nightly release
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/zoff99/zoxcore_local_fork'
+        run: git tag -f nightly && git push origin nightly -f
+
+      - name: Upload to nightly release
+        uses: ncipollo/release-action@v1
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/zoff99/zoxcore_local_fork'
+        with:
+          allowUpdates: true
+          tag: nightly
+          omitBodyDuringUpdate: true
+          omitNameDuringUpdate: true
+          prerelease: true
+          replacesArtifacts: true
+          token: ${{ secrets.GITHUB_TOKEN }}
+          artifacts: "coverage_01_screen*.png,coverage_report.txt"
