@@ -70,7 +70,10 @@ jobs:
           echo "c-toxcore test coverage (toxcore, toxav, toxencryptsave)" > out.txt
           echo "" >> out.txt
           cd _build/
-          ctest -j"$(nproc)" --timeout 300 --repeat until-pass:3 2>&1 | tee ../ctest_output.txt || true
+          rc=0
+          ctest -j"$(nproc)" --timeout 300 --repeat until-pass:3 > ../ctest_output.txt 2>&1 || rc=$?
+          cat ../ctest_output.txt
+          if [ $rc -ne 0 ]; then echo "ctest failed with exit code $rc" | tee -a ../ci_failed.txt ; fi
           grep -E 'tests passed|Total Test time' ../ctest_output.txt | tee -a ../out.txt || true
 
       - name: run custom tests for coverage
@@ -114,6 +117,7 @@ jobs:
             fi
           done
           echo "custom tests: $ok_ passed, $failed_ failed, $timeout_ timeout out of $all_" | tee -a out.txt
+          if [ $failed_ -ne 0 ]; then echo "$failed_ custom tests failed or did not compile" | tee -a ci_failed.txt ; fi
 
       - name: get coverage
         run: |
@@ -128,6 +132,7 @@ jobs:
             grep -E '^(lines|functions|branches):' ../gcovr_stdout.txt | tee -a ../out.txt
           else
             echo "gcovr failed:" | tee -a ../out.txt
+            echo "gcovr failed" >> ../ci_failed.txt
             tail -n 3 ../gcovr_stderr.txt | cut -c1-90 | tee -a ../out.txt
           fi
 
@@ -155,6 +160,16 @@ jobs:
             coverage_01_screen*.png
             coverage_report.txt
             ctest_output.txt
+
+      # the image above is still made and kept as an artifact of this run,
+      # but nothing goes to the nightly release when something failed.
+      - name: fail the run if a test or the coverage failed
+        run: |
+          if [ -s ci_failed.txt ]; then
+            echo "ERR: not uploading to the nightly release:"
+            cat ci_failed.txt
+            exit 1
+          fi
 
       - name: Move nightly tag to head for nightly release
         if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/zoff99/zoxcore_local_fork'
