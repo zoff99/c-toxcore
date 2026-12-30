@@ -22439,6 +22439,8 @@ struct Friend_Connections {
     global_status_cb *global_status_callback;
     void *global_status_callback_object;
 
+    uint64_t last_run;  // of do_friend_connections
+
     uint64_t last_lan_discovery;
     uint16_t next_lan_port;
 
@@ -23386,6 +23388,12 @@ void do_friend_connections(Friend_Connections *fr_c, void *userdata)
 
     ESTIMATE_CPU_CYCLES(fr_c->num_cons * 10000); /* estimated cost of iterating friend connections */
 
+    // If we were asleep, our friends think that we're gone. Don't wait for the timeout. It starts
+    // again with each packet, and there may be some old ones.
+    const bool was_asleep = fr_c->last_run != 0
+                            && fr_c->last_run + FRIEND_CONNECTION_TIMEOUT - FRIEND_PING_INTERVAL < temp_time;
+    fr_c->last_run = temp_time;
+
     for (uint32_t i = 0; i < fr_c->num_cons; ++i) {
         Friend_Conn *const friend_con = get_conn(fr_c, i);
 
@@ -23418,7 +23426,7 @@ void do_friend_connections(Friend_Connections *fr_c, void *userdata)
                     send_relays(fr_c, i);
                 }
 
-                if (friend_con->ping_lastrecv + FRIEND_CONNECTION_TIMEOUT < temp_time) {
+                if (was_asleep || friend_con->ping_lastrecv + FRIEND_CONNECTION_TIMEOUT < temp_time) {
                     /* If we stopped receiving ping packets, kill it. */
                     crypto_kill(fr_c->net_crypto, friend_con->crypt_connection_id);
                     friend_con->crypt_connection_id = -1;
@@ -28439,16 +28447,24 @@ int pack_gc_saved_peers(const GC_Chat *chat, uint8_t *data, uint16_t length, uin
             }
         }
 
-        if (ipport_isset(&saved_peer->tcp_relay.ip_port)) {
-            if (packed_len > length) {
-                return -1;
-            }
+        if (packed_len > length) {
+            return -1;
+        }
 
-            packed_tcp_len = pack_nodes(chat->log, data + packed_len, length - packed_len, &saved_peer->tcp_relay, 1);
+        // Always write a relay, because otherwise the public key could be mistaken for one.
+        Node_format tcp_relay = saved_peer->tcp_relay;
 
-            if (packed_tcp_len > 0) {
-                packed_len += packed_tcp_len;
-            }
+        if (!ipport_isset(&tcp_relay.ip_port)) {
+            tcp_relay = (Node_format) {
+                0
+            };
+            tcp_relay.ip_port.ip.family = net_family_tcp_ipv4();
+        }
+
+        packed_tcp_len = pack_nodes(chat->log, data + packed_len, length - packed_len, &tcp_relay, 1);
+
+        if (packed_tcp_len > 0) {
+            packed_len += packed_tcp_len;
         }
 
         if (packed_len + ENC_PUBLIC_KEY_SIZE > length) {
@@ -36158,11 +36174,15 @@ static size_t load_gc_peers(GC_Chat *chat, const GC_SavedPeerInfo *addrs, uint16
             continue;
         }
 
-        add_tcp_relay_global(chat->tcp_conn, &addrs[i].tcp_relay.ip_port, addrs[i].tcp_relay.public_key);
+        int add_tcp_result = -1;
 
-        const int add_tcp_result = add_tcp_relay_connection(chat->tcp_conn, gconn->tcp_connection_num,
-                                   &addrs[i].tcp_relay.ip_port,
-                                   addrs[i].tcp_relay.public_key);
+        if (ipport_isset(&addrs[i].tcp_relay.ip_port)) {
+            add_tcp_relay_global(chat->tcp_conn, &addrs[i].tcp_relay.ip_port, addrs[i].tcp_relay.public_key);
+
+            add_tcp_result = add_tcp_relay_connection(chat->tcp_conn, gconn->tcp_connection_num,
+                             &addrs[i].tcp_relay.ip_port,
+                             addrs[i].tcp_relay.public_key);
+        }
 
         if (add_tcp_result == -1 && !ip_port_is_set) {
             gcc_mark_for_deletion(gconn, chat->tcp_conn, GC_EXIT_TYPE_DISCONNECTED, nullptr, 0);
@@ -45106,11 +45126,6 @@ void kill_messenger(Messenger *m)
 #include <windows.h>
 #endif
 
-#ifdef __APPLE__
-#include <mach/clock.h>
-#include <mach/mach.h>
-#endif
-
 #ifndef OS_WIN32
 #include <sys/time.h>
 #endif
@@ -45120,6 +45135,17 @@ void kill_messenger(Messenger *m)
 #include <stdlib.h>
 #include <time.h>
 
+
+#ifndef OS_WIN32
+// While a phone or laptop is asleep, most clocks stop. We need one that doesn't, because our friends'
+// clocks don't stop either.
+#ifdef CLOCK_BOOTTIME
+#define CLOCK_WITH_SLEEP CLOCK_BOOTTIME
+#else
+// It doesn't stop on Apple systems.
+#define CLOCK_WITH_SLEEP CLOCK_MONOTONIC
+#endif /* CLOCK_BOOTTIME */
+#endif /* OS_WIN32 */
 
 /** don't call into system billions of times for no reason */
 struct Mono_Time {
@@ -45167,23 +45193,6 @@ static uint64_t current_time_monotonic_default(void *user_data)
     return timespec_to_u64(sp);
 }
 #else // !OS_WIN32
-#ifdef __APPLE__
-non_null()
-static uint64_t current_time_monotonic_default(void *user_data)
-{
-    struct timespec clock_mono;
-    clock_serv_t muhclock;
-    mach_timespec_t machtime;
-
-    host_get_clock_service(mach_host_self(), SYSTEM_CLOCK, &muhclock);
-    clock_get_time(muhclock, &machtime);
-    mach_port_deallocate(mach_task_self(), muhclock);
-
-    clock_mono.tv_sec = machtime.tv_sec;
-    clock_mono.tv_nsec = machtime.tv_nsec;
-    return timespec_to_u64(clock_mono);
-}
-#else // !__APPLE__
 non_null()
 static uint64_t current_time_monotonic_default(void *user_data)
 {
@@ -45193,10 +45202,13 @@ static uint64_t current_time_monotonic_default(void *user_data)
     assert(user_data == nullptr);
 #endif
     struct timespec clock_mono;
-    clock_gettime(CLOCK_MONOTONIC, &clock_mono);
+
+    if (clock_gettime(CLOCK_WITH_SLEEP, &clock_mono) != 0) {
+        clock_gettime(CLOCK_MONOTONIC, &clock_mono);
+    }
+
     return timespec_to_u64(clock_mono);
 }
-#endif // !__APPLE__
 #endif // !OS_WIN32
 
 
@@ -53865,6 +53877,18 @@ static int client_add_to_list(Onion_Client *onion_c, uint32_t num, const uint8_t
     }
 
     node_list[index].path_used = path_used;
+
+    // Send the first ping ID from a new node back at once. It then stores us
+    // in one round trip. Later ones wait for the interval, or a node that never
+    // stores us could keep us sending.
+    if (num == 0 && !stored && is_stored == 0
+            && client_send_announce_request(onion_c, 0, &node_list[index].ip_port, node_list[index].public_key,
+                                            node_list[index].ping_id, path_used) == 0) {
+        node_list[index].last_pinged = mono_time_get(onion_c->mono_time);
+        ++node_list[index].pings_since_last_response;
+        onion_c->last_announce = mono_time_get(onion_c->mono_time);
+    }
+
     return 0;
 }
 
@@ -57245,6 +57269,10 @@ static int do_confirmed_TCP(const Logger *logger, TCP_Client_Connection *conn, c
     tcp_send_ping_response(logger, conn);
     tcp_send_ping_request(logger, conn);
 
+    // If we were asleep, the relay has closed the connection. It may not have been able to tell us.
+    const bool was_asleep = conn->last_pinged != 0
+                            && mono_time_is_timeout(mono_time, conn->last_pinged, TCP_PING_FREQUENCY + TCP_PING_TIMEOUT);
+
     if (mono_time_is_timeout(mono_time, conn->last_pinged, TCP_PING_FREQUENCY)) {
         uint64_t ping_id = random_u64(conn->con.rng);
 
@@ -57266,6 +57294,10 @@ static int do_confirmed_TCP(const Logger *logger, TCP_Client_Connection *conn, c
     while (tcp_process_packet(logger, conn, userdata)) {
         // Keep reading until error or out of data.
         continue;
+    }
+
+    if (was_asleep) {
+        conn->status = TCP_CLIENT_DISCONNECTED;
     }
 
     return 0;
