@@ -904,6 +904,10 @@ static int do_confirmed_TCP(const Logger *logger, TCP_Client_Connection *conn, c
     tcp_send_ping_response(logger, conn);
     tcp_send_ping_request(logger, conn);
 
+    // If we were asleep, the relay has closed the connection. It may not have been able to tell us.
+    const bool was_asleep = conn->last_pinged != 0
+                            && mono_time_is_timeout(mono_time, conn->last_pinged, TCP_PING_FREQUENCY + TCP_PING_TIMEOUT);
+
     if (mono_time_is_timeout(mono_time, conn->last_pinged, TCP_PING_FREQUENCY)) {
         uint64_t ping_id = random_u64(conn->con.rng);
 
@@ -925,6 +929,10 @@ static int do_confirmed_TCP(const Logger *logger, TCP_Client_Connection *conn, c
     while (tcp_process_packet(logger, conn, userdata)) {
         // Keep reading until error or out of data.
         continue;
+    }
+
+    if (was_asleep) {
+        conn->status = TCP_CLIENT_DISCONNECTED;
     }
 
     return 0;
