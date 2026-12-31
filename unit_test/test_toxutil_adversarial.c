@@ -443,16 +443,17 @@ bool test_recv_alter_kind(void)
     Tox *tox = setup_with_friend(&fn);
     T_ASSERT_PTR_NOT_NULL(tox, "setup failed");
 
-    /* The code has an empty branch for TOX_FILE_KIND_MESSAGEV2_ALTER.
-     * It should just ignore it and not crash. */
+    /* No callback is set for corrections. It should just ignore it and
+     * not crash. */
     tox_utils_file_recv_cb(tox, fn, 0, TOX_FILE_KIND_MESSAGEV2_ALTER, 64,
                            (const uint8_t *)"alt", 3, NULL);
 
-    /* Sending a chunk for it should fall through to the real callback
-     * because it wasn't added to the incoming FT list. */
+    /* The chunk is copied, and the end of the filetransfer without a
+     * correct message is ignored. */
     uint8_t chunk[16];
     memset(chunk, 'U', sizeof(chunk));
     tox_utils_file_recv_chunk_cb(tox, fn, 0, 0, chunk, sizeof(chunk), NULL);
+    tox_utils_file_recv_chunk_cb(tox, fn, 0, 16, NULL, 0, NULL);
 
     tox_utils_kill(tox);
     return true;
