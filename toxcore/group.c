@@ -3700,9 +3700,6 @@ static State_Load_Status load_conferences_helper(Group_Chats *g_c, const uint8_t
     while (length >= (uint32_t)(data - init_data) + SAVED_CONF_SIZE_CONSTANT) {
         const int groupnumber = create_group_chat(g_c);
 
-        // Helpful for testing
-        assert(groupnumber != -1);
-
         if (groupnumber == -1) {
             // If this fails there's a serious problem, don't bother with cleanup
             LOGGER_ERROR(g_c->m->log, "conference creation failed");
