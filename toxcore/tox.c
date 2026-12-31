@@ -5540,8 +5540,7 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
 
     } else { // TOX_FILE_KIND_MESSAGEV2_ALTER
         if (alter_type == TOX_MESSAGEV2_ALTER_TYPE_CORRECT) {
-            // TODO(zoff): * write me *
-            // TODO(zoff): * write me *
+            // HINT: this needs the id of the message to correct, use tox_messagev2_correct_wrap()
         } else { // TOX_MESSAGEV2_ALTER_TYPE_DELETE
             // TODO(zoff): * write me *
             // TODO(zoff): * write me *
@@ -5549,6 +5548,44 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
     }
 
     return result_code;
+}
+
+bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
+                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                uint8_t *raw_message, uint8_t *msgid)
+{
+    if (message_text == nullptr || alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
+        return false;
+    }
+
+    if (text_length == 0 || text_length > TOX_MESSAGEV2_MAX_TEXT_LENGTH) {
+        return false;
+    }
+
+    const uint8_t alter_type = TOX_MESSAGEV2_ALTER_TYPE_CORRECT;
+    uint8_t *raw_message_cpy = raw_message;
+
+    /* Tox keys are 32 bytes, so we use this directly as new "message id" */
+    new_symmetric_key_implicit_random(msgid);
+
+    memcpy(raw_message_cpy, msgid, TOX_PUBLIC_KEY_SIZE);
+    raw_message_cpy += TOX_PUBLIC_KEY_SIZE;
+
+    memcpy(raw_message_cpy, &ts_sec, 4);
+    raw_message_cpy += 4;
+
+    memcpy(raw_message_cpy, &ts_ms, 2);
+    raw_message_cpy += 2;
+
+    memcpy(raw_message_cpy, &alter_type, 1);
+    raw_message_cpy += 1;
+
+    memcpy(raw_message_cpy, alter_id, TOX_PUBLIC_KEY_SIZE);
+    raw_message_cpy += TOX_PUBLIC_KEY_SIZE;
+
+    memcpy(raw_message_cpy, message_text, text_length);
+
+    return true;
 }
 
 /*
@@ -5569,7 +5606,7 @@ bool tox_messagev2_get_message_id(const uint8_t *raw_message, uint8_t *msg_id)
     return true;
 }
 
-bool tox_messagev2_get_message_alter_id(uint8_t *raw_message, uint8_t *alter_id)
+bool tox_messagev2_get_message_alter_id(const uint8_t *raw_message, uint8_t *alter_id)
 {
     if (raw_message == nullptr) {
         return false;
@@ -5612,7 +5649,7 @@ uint32_t tox_messagev2_get_sync_message_type(const uint8_t *raw_message)
 }
 
 
-uint8_t tox_messagev2_get_alter_type(uint8_t *raw_message)
+uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message)
 {
     if (raw_message == nullptr) {
         return false;
@@ -5705,9 +5742,17 @@ bool tox_messagev2_get_message_text(const uint8_t *raw_message, uint32_t raw_mes
             *text_length = 0;
             return false;
         } else { // TOX_MESSAGEV2_ALTER_TYPE_CORRECT
-            // TODO(zoff): * write me *
-            *text_length = 0;
-            return false;
+            const uint32_t header_size = tox_messagev2_size(0, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                                         TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+
+            // HINT: we want at least 1 byte of real message text
+            if (raw_message_len < (header_size + 1)) {
+                *text_length = 0;
+                return false;
+            }
+
+            *text_length = raw_message_len - header_size;
+            memcpy(message_text, raw_message + header_size, *text_length);
         }
     } else { // TOX_FILE_KIND_MESSAGEV2_SEND
         // HINT: we want at least 1 byte of real message text

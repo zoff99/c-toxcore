@@ -3550,14 +3550,30 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
                         const uint8_t *message_text, uint32_t ts_sec,
                         uint16_t ts_ms, uint8_t *raw_message,
                         uint8_t *msgid);
+
+// wrap a message that corrects (edits) the text of a message that was sent before
+//         text_length      length of the new text, from 1 to TOX_MESSAGEV2_MAX_TEXT_LENGTH
+//         message_text     the new text
+//         alter_id         message hash of the message to correct, exactly TOX_PUBLIC_KEY_SIZE byte long
+//         ts_sec           unixtimestamp of the correction (in seconds since epoch)
+//         ts_ms            unixtimestamp of the correction (millisecond part)
+//         raw_message      buffer that will be filled with the wrapped data. it needs a size of
+//                          tox_messagev2_size(text_length, TOX_FILE_KIND_MESSAGEV2_ALTER,
+//                          TOX_MESSAGEV2_ALTER_TYPE_CORRECT) bytes
+//         msgid            filled buffer of the message hash of the correction itself,
+//                          exactly TOX_PUBLIC_KEY_SIZE byte long
+// return: bool             true -> if message was wrapped OK
+bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
+                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                uint8_t *raw_message, uint8_t *msgid);
 /*
 * receiving
 */
 bool tox_messagev2_get_message_id(const uint8_t *raw_message, uint8_t *msg_id);
-bool tox_messagev2_get_message_alter_id(uint8_t *raw_message, uint8_t *alter_id);
+bool tox_messagev2_get_message_alter_id(const uint8_t *raw_message, uint8_t *alter_id);
 bool tox_messagev2_get_sync_message_pubkey(const uint8_t *raw_message, uint8_t *pubkey);
 uint32_t tox_messagev2_get_sync_message_type(const uint8_t *raw_message);
-uint8_t tox_messagev2_get_alter_type(uint8_t *raw_message);
+uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message);
 uint32_t tox_messagev2_get_ts_sec(const uint8_t *raw_message);
 uint16_t tox_messagev2_get_ts_ms(const uint8_t *raw_message);
 bool tox_messagev2_get_sync_message_data(const uint8_t *raw_message, uint32_t raw_message_len,
