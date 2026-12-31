@@ -1135,7 +1135,10 @@ int vc_reconfigure_encoder_h264(Logger *log, VCSession *vc, uint32_t bit_rate,
                     //              (int)bit_rate);
 
                     // free old stuff ---------
-                    x264_encoder_close(vc->h264_encoder);
+                    if (vc->h264_encoder) {
+                        x264_encoder_close(vc->h264_encoder);
+                    }
+
                     x264_picture_clean(&(vc->h264_in_pic));
                     // free old stuff ---------
 
@@ -1710,6 +1713,11 @@ uint32_t encode_frame_h264(ToxAV *av, uint32_t friend_number, uint16_t width, ui
 {
 
     if (call->video->x264_software_encoder_used == 1) {
+
+        if (call->video->h264_encoder == NULL) {
+            // x264 could not be opened for this frame size (odd width or height ...)
+            return 1;
+        }
 
         memcpy(call->video->h264_in_pic.img.plane[0], y, width * height);
         memcpy(call->video->h264_in_pic.img.plane[1], u, (width / 2) * (height / 2));
