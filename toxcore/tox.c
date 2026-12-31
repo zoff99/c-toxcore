@@ -1069,6 +1069,10 @@ void tox_kill(Tox *tox)
 
 void tox_get_options(Tox *tox, struct Tox_Options *options)
 {
+    if (tox == nullptr || options == nullptr) {
+        return;
+    }
+
     tox_options_default(options);
     const Messenger_Options *m_options = &tox->m->options;
 
