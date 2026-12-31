@@ -3498,6 +3498,10 @@ void* toxav_ngc_video_init(const uint16_t v_bitrate, const uint16_t max_quantize
 {
     struct ToxAV_NGC_vcoders *ngc_video_coders = calloc(1, sizeof(struct ToxAV_NGC_vcoders));
 
+    if (ngc_video_coders == NULL) {
+        return NULL;
+    }
+
     // ENCODER -------
     toxav_ngc_video_init_encoder_only(ngc_video_coders,
             ngc_video_coders->ngc__v_encoder_bitrate,
