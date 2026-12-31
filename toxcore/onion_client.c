@@ -20,7 +20,7 @@
 #include "util.h"
 
 /** @brief defines for the array size and timeout for onion announce packets. */
-#define ANNOUNCE_ARRAY_SIZE 256
+#define ANNOUNCE_ARRAY_SIZE 1024
 #define ANNOUNCE_TIMEOUT 10
 
 /* How often we allow re-population when a friend has too few nodes */
