@@ -3703,6 +3703,11 @@ bool toxav_ngc_video_encode(void *vngc, const uint16_t vbitrate, const uint32_t 
     }
 
 
+    // the input picture of the encoder is made for 480x640 pixels
+    if (((uint32_t)width * height) > (480 * 640)) {
+        return false;
+    }
+
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[0], y, width * height);
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[1], u, (width / 2) * (height / 2));
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[2], v, (width / 2) * (height / 2));
