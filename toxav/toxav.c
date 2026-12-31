@@ -3994,6 +3994,10 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
 {
     struct ToxAV_NGC_acoders *ngc_audio_coders = calloc(1, sizeof(struct ToxAV_NGC_acoders));
 
+    if (ngc_audio_coders == nullptr) {
+        return nullptr;
+    }
+
     // ENCODER -------
     int status_enc = OPUS_OK;
     OpusEncoder *opus_encoder = opus_encoder_create(sampling_rate, channel_count, OPUS_APPLICATION_VOIP, &status_enc);
@@ -4001,6 +4005,7 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
     if (status_enc != OPUS_OK) {
         printf("Error while starting audio encoder: %s\n", opus_strerror(status_enc));
         ngc_audio_coders->ngc__opus_encoder = nullptr;
+        opus_encoder = nullptr;
     } else {
         printf("starting audio encoder OK: %s\n", opus_strerror(status_enc));
         ngc_audio_coders->ngc__opus_encoder = opus_encoder;
@@ -4012,30 +4017,40 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
 
     // bitrate in bits per second !!
     // Rates from 500 to 512000 bits per second are meaningful
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_BITRATE(bit_rate));
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+    // an encoder that is not there, or was destroyed after an error, is not used again
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_BITRATE(bit_rate));
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
 
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_VBR(1));
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_VBR(1));
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
 
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_INBAND_FEC(1));
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_PACKET_LOSS_PERC(NGC__AUDIO_OPUS_PACKET_LOSS_PERC));
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_INBAND_FEC(1));
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_PACKET_LOSS_PERC(NGC__AUDIO_OPUS_PACKET_LOSS_PERC));
 
-    printf("starting audio encoder complexity: %d\n", (int)NGC__AUDIO_OPUS_COMPLEXITY);
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_COMPLEXITY(NGC__AUDIO_OPUS_COMPLEXITY));
+        printf("starting audio encoder complexity: %d\n", (int)NGC__AUDIO_OPUS_COMPLEXITY);
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_COMPLEXITY(NGC__AUDIO_OPUS_COMPLEXITY));
 
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
     // ENCODER -------
 
