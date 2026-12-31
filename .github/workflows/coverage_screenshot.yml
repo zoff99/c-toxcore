@@ -125,10 +125,12 @@ jobs:
           gcovr -r .. \
             --filter ../toxcore/ --filter ../toxav/ --filter ../toxencryptsave/ \
             --exclude '.*_test\.cc?$' --exclude '.*test_util.*' \
+            --exclude '.*/toxcore/events/.*' \
             --gcov-ignore-parse-errors=negative_hits.warn \
             -s --txt ../coverage_report.txt . > ../gcovr_stdout.txt 2> ../gcovr_stderr.txt || true
           tail -n 20 ../gcovr_stderr.txt
           if grep -q -E '^(lines|functions|branches):' ../gcovr_stdout.txt ; then
+            echo "coverage without toxcore/events:" | tee -a ../out.txt
             grep -E '^(lines|functions|branches):' ../gcovr_stdout.txt | tee -a ../out.txt
           else
             echo "gcovr failed:" | tee -a ../out.txt
