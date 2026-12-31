@@ -708,9 +708,8 @@ static void test_peers_and_messages(void)
     tox_group_savedpeer_get_public_key(a, groups[0], 0, buffer, &peer_error);
     tox_group_get_health(a);
 
-    /* A peer that has just joined does not get the messages of the first
-     * seconds (seen with 3 messages sent 2 seconds after the join: they were
-     * never delivered). So send until everybody hears us. */
+    /* A message that is sent before the handshake with a new peer is done
+     * does not reach that peer. So send until everybody hears us. */
     const uint64_t warm_up_end = now_ms() + 60000;
 
     while ((states[1].messages == 0 || states[2].messages == 0) && now_ms() < warm_up_end) {
