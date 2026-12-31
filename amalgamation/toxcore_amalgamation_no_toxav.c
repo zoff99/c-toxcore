@@ -27794,9 +27794,6 @@ static State_Load_Status load_conferences_helper(Group_Chats *g_c, const uint8_t
     while (length >= (uint32_t)(data - init_data) + SAVED_CONF_SIZE_CONSTANT) {
         const int groupnumber = create_group_chat(g_c);
 
-        // Helpful for testing
-        assert(groupnumber != -1);
-
         if (groupnumber == -1) {
             // If this fails there's a serious problem, don't bother with cleanup
             LOGGER_ERROR(g_c->m->log, "conference creation failed");
@@ -37050,7 +37047,7 @@ static void group_delete(GC_Session *c, GC_Chat *chat)
         c->chats_index = i;
 
         if (!realloc_groupchats(c, c->chats_index)) {
-            LOGGER_ERROR(chat->log, "Failed to reallocate groupchats array");
+            LOGGER_ERROR(c->messenger->log, "Failed to reallocate groupchats array");
         }
     }
 }
@@ -37088,7 +37085,7 @@ void kill_dht_groupchats(GC_Session *c)
         }
 
         if (kill_group(c, chat) != 0) {
-            LOGGER_WARNING(chat->log, "Failed to send group exit packet");
+            LOGGER_WARNING(c->messenger->log, "Failed to send group exit packet");
         }
     }
 
@@ -55286,6 +55283,20 @@ static void do_announce(Onion_Client *onion_c)
             client_send_announce_request(onion_c, 0, &path_nodes[num].ip_port,
                                          path_nodes[num].public_key, nullptr, -1);
         }
+
+        /* The nodes that answered us once may all be gone. While we are
+         * offline, try the bootstrap nodes as well: only an answer puts a
+         * new node into the list above.
+         */
+        const uint16_t num_nodes_bs = min_u16(onion_c->path_nodes_index_bs, MAX_PATH_NODES);
+
+        if (!self_startup_active && onion_c->onion_connected == 0 && path_nodes != onion_c->path_nodes_bs
+                && num_nodes_bs != 0 && onion_repopulate_budget_allow(onion_c)) {
+            const uint32_t num = random_range_u32(onion_c->rng, num_nodes_bs);
+
+            client_send_announce_request(onion_c, 0, &onion_c->path_nodes_bs[num].ip_port,
+                                         onion_c->path_nodes_bs[num].public_key, nullptr, -1);
+        }
     }
 }
 
@@ -62285,6 +62296,10 @@ void tox_kill(Tox *tox)
 
 void tox_get_options(Tox *tox, struct Tox_Options *options)
 {
+    if (tox == nullptr || options == nullptr) {
+        return;
+    }
+
     tox_options_default(options);
     const Messenger_Options *m_options = &tox->m->options;
 
@@ -63539,6 +63554,11 @@ bool tox_file_send_chunk(Tox *tox, uint32_t friend_number, uint32_t file_number,
     // No chunk is this long: send_file_data, which checks the rest, takes 16 bits.
     if (length > UINT16_MAX) {
         SET_ERROR_PARAMETER(error, TOX_ERR_FILE_SEND_CHUNK_INVALID_LENGTH);
+        return false;
+    }
+
+    if (data == nullptr && length != 0) {
+        SET_ERROR_PARAMETER(error, TOX_ERR_FILE_SEND_CHUNK_NULL);
         return false;
     }
 
