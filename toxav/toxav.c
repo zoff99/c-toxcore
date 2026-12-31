@@ -1526,6 +1526,12 @@ bool toxav_video_send_frame_age(ToxAV *av, uint32_t friend_number, uint16_t widt
         goto END;
     }
 
+    if (width == 0 || height == 0) {
+        pthread_mutex_unlock(call->mutex_video);
+        rc = TOXAV_ERR_SEND_FRAME_INVALID;
+        goto END;
+    }
+
     uint64_t ms_to_last_frame = 1;
 
     if (call->video) {
