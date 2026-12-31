@@ -30363,9 +30363,6 @@ static State_Load_Status load_conferences_helper(Group_Chats *g_c, const uint8_t
     while (length >= (uint32_t)(data - init_data) + SAVED_CONF_SIZE_CONSTANT) {
         const int groupnumber = create_group_chat(g_c);
 
-        // Helpful for testing
-        assert(groupnumber != -1);
-
         if (groupnumber == -1) {
             // If this fails there's a serious problem, don't bother with cleanup
             LOGGER_ERROR(g_c->m->log, "conference creation failed");
@@ -39619,7 +39616,7 @@ static void group_delete(GC_Session *c, GC_Chat *chat)
         c->chats_index = i;
 
         if (!realloc_groupchats(c, c->chats_index)) {
-            LOGGER_ERROR(chat->log, "Failed to reallocate groupchats array");
+            LOGGER_ERROR(c->messenger->log, "Failed to reallocate groupchats array");
         }
     }
 }
@@ -39657,7 +39654,7 @@ void kill_dht_groupchats(GC_Session *c)
         }
 
         if (kill_group(c, chat) != 0) {
-            LOGGER_WARNING(chat->log, "Failed to send group exit packet");
+            LOGGER_WARNING(c->messenger->log, "Failed to send group exit packet");
         }
     }
 
@@ -57855,6 +57852,20 @@ static void do_announce(Onion_Client *onion_c)
             client_send_announce_request(onion_c, 0, &path_nodes[num].ip_port,
                                          path_nodes[num].public_key, nullptr, -1);
         }
+
+        /* The nodes that answered us once may all be gone. While we are
+         * offline, try the bootstrap nodes as well: only an answer puts a
+         * new node into the list above.
+         */
+        const uint16_t num_nodes_bs = min_u16(onion_c->path_nodes_index_bs, MAX_PATH_NODES);
+
+        if (!self_startup_active && onion_c->onion_connected == 0 && path_nodes != onion_c->path_nodes_bs
+                && num_nodes_bs != 0 && onion_repopulate_budget_allow(onion_c)) {
+            const uint32_t num = random_range_u32(onion_c->rng, num_nodes_bs);
+
+            client_send_announce_request(onion_c, 0, &onion_c->path_nodes_bs[num].ip_port,
+                                         onion_c->path_nodes_bs[num].public_key, nullptr, -1);
+        }
     }
 }
 
@@ -64854,6 +64865,10 @@ void tox_kill(Tox *tox)
 
 void tox_get_options(Tox *tox, struct Tox_Options *options)
 {
+    if (tox == nullptr || options == nullptr) {
+        return;
+    }
+
     tox_options_default(options);
     const Messenger_Options *m_options = &tox->m->options;
 
@@ -66108,6 +66123,11 @@ bool tox_file_send_chunk(Tox *tox, uint32_t friend_number, uint32_t file_number,
     // No chunk is this long: send_file_data, which checks the rest, takes 16 bits.
     if (length > UINT16_MAX) {
         SET_ERROR_PARAMETER(error, TOX_ERR_FILE_SEND_CHUNK_INVALID_LENGTH);
+        return false;
+    }
+
+    if (data == nullptr && length != 0) {
+        SET_ERROR_PARAMETER(error, TOX_ERR_FILE_SEND_CHUNK_NULL);
         return false;
     }
 
@@ -80609,6 +80629,11 @@ ToxAV *toxav_new(Tox *tox, Toxav_Err_New *error)
         goto RETURN;
     }
 
+    if (tox_get_av_object(tox) != nullptr) {
+        rc = TOXAV_ERR_NEW_MULTIPLE;
+        goto RETURN;
+    }
+
     av = (ToxAV *)calloc(sizeof(ToxAV), 1);
 
     if (av == nullptr) {
@@ -81991,6 +82016,12 @@ bool toxav_video_send_frame_age(ToxAV *av, uint32_t friend_number, uint16_t widt
     if (y == NULL || u == NULL || v == NULL) {
         pthread_mutex_unlock(call->mutex_video);
         rc = TOXAV_ERR_SEND_FRAME_NULL;
+        goto END;
+    }
+
+    if (width == 0 || height == 0) {
+        pthread_mutex_unlock(call->mutex_video);
+        rc = TOXAV_ERR_SEND_FRAME_INVALID;
         goto END;
     }
 
@@ -83960,6 +83991,10 @@ void* toxav_ngc_video_init(const uint16_t v_bitrate, const uint16_t max_quantize
 {
     struct ToxAV_NGC_vcoders *ngc_video_coders = calloc(1, sizeof(struct ToxAV_NGC_vcoders));
 
+    if (ngc_video_coders == NULL) {
+        return NULL;
+    }
+
     // ENCODER -------
     toxav_ngc_video_init_encoder_only(ngc_video_coders,
             ngc_video_coders->ngc__v_encoder_bitrate,
@@ -84456,6 +84491,10 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
 {
     struct ToxAV_NGC_acoders *ngc_audio_coders = calloc(1, sizeof(struct ToxAV_NGC_acoders));
 
+    if (ngc_audio_coders == nullptr) {
+        return nullptr;
+    }
+
     // ENCODER -------
     int status_enc = OPUS_OK;
     OpusEncoder *opus_encoder = opus_encoder_create(sampling_rate, channel_count, OPUS_APPLICATION_VOIP, &status_enc);
@@ -84463,6 +84502,7 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
     if (status_enc != OPUS_OK) {
         printf("Error while starting audio encoder: %s\n", opus_strerror(status_enc));
         ngc_audio_coders->ngc__opus_encoder = nullptr;
+        opus_encoder = nullptr;
     } else {
         printf("starting audio encoder OK: %s\n", opus_strerror(status_enc));
         ngc_audio_coders->ngc__opus_encoder = opus_encoder;
@@ -84474,30 +84514,40 @@ void* toxav_ngc_audio_init(const int32_t bit_rate, const int32_t sampling_rate, 
 
     // bitrate in bits per second !!
     // Rates from 500 to 512000 bits per second are meaningful
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_BITRATE(bit_rate));
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+    // an encoder that is not there, or was destroyed after an error, is not used again
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_BITRATE(bit_rate));
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
 
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_VBR(1));
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_VBR(1));
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
 
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_INBAND_FEC(1));
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_PACKET_LOSS_PERC(NGC__AUDIO_OPUS_PACKET_LOSS_PERC));
+    if (opus_encoder != nullptr) {
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_INBAND_FEC(1));
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_PACKET_LOSS_PERC(NGC__AUDIO_OPUS_PACKET_LOSS_PERC));
 
-    printf("starting audio encoder complexity: %d\n", (int)NGC__AUDIO_OPUS_COMPLEXITY);
-    status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_COMPLEXITY(NGC__AUDIO_OPUS_COMPLEXITY));
+        printf("starting audio encoder complexity: %d\n", (int)NGC__AUDIO_OPUS_COMPLEXITY);
+        status_enc = opus_encoder_ctl(opus_encoder, OPUS_SET_COMPLEXITY(NGC__AUDIO_OPUS_COMPLEXITY));
 
-    if (status_enc != OPUS_OK) {
-        printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
-        opus_encoder_destroy(opus_encoder);
-        ngc_audio_coders->ngc__opus_encoder = nullptr;
+        if (status_enc != OPUS_OK) {
+            printf("Error while setting encoder ctl: %s\n", opus_strerror(status_enc));
+            opus_encoder_destroy(opus_encoder);
+            ngc_audio_coders->ngc__opus_encoder = nullptr;
+            opus_encoder = nullptr;
+        }
     }
     // ENCODER -------
 
@@ -87874,7 +87924,10 @@ int vc_reconfigure_encoder_h264(Logger *log, VCSession *vc, uint32_t bit_rate,
                     //              (int)bit_rate);
 
                     // free old stuff ---------
-                    x264_encoder_close(vc->h264_encoder);
+                    if (vc->h264_encoder) {
+                        x264_encoder_close(vc->h264_encoder);
+                    }
+
                     x264_picture_clean(&(vc->h264_in_pic));
                     // free old stuff ---------
 
@@ -88449,6 +88502,11 @@ uint32_t encode_frame_h264(ToxAV *av, uint32_t friend_number, uint16_t width, ui
 {
 
     if (call->video->x264_software_encoder_used == 1) {
+
+        if (call->video->h264_encoder == NULL) {
+            // x264 could not be opened for this frame size (odd width or height ...)
+            return 1;
+        }
 
         memcpy(call->video->h264_in_pic.img.plane[0], y, width * height);
         memcpy(call->video->h264_in_pic.img.plane[1], u, (width / 2) * (height / 2));
