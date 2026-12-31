@@ -326,6 +326,8 @@ static void test_self(Tox *tox)
     tox_get_options(tox, options);
     CHECK(tox_options_get_udp_enabled(options));
     tox_options_free(options);
+    tox_get_options(tox, NULL);
+    tox_get_options(NULL, NULL);
 
     Tox_Err_Bootstrap bootstrap_error;
     CHECK(!tox_bootstrap(tox, NULL, 33445, public_key, &bootstrap_error) && bootstrap_error == TOX_ERR_BOOTSTRAP_NULL);

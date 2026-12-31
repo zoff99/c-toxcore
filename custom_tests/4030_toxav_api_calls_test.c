@@ -326,8 +326,9 @@ static void setup(void)
         set_av_callbacks(i, false);
     }
 
-    /* not tested: a second toxav_new() for the same Tox. It is not refused
-     * (no TOXAV_ERR_NEW_MULTIPLE) and takes over the callbacks of the first. */
+    /* only one ToxAV for a Tox */
+    CHECK(toxav_new(toxes[0], &new_error) == NULL && new_error == TOXAV_ERR_NEW_MULTIPLE);
+    CHECK(toxav_new(toxes[0], NULL) == NULL);
     toxav_kill(NULL);
 
     tox_self_get_dht_id(toxes[0], dht_id);

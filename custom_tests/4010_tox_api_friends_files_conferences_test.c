@@ -555,6 +555,7 @@ static void test_files(void)
     CHECK(!tox_file_control(a, ab, file, TOX_FILE_CONTROL_CANCEL, &control_error)
           && control_error == TOX_ERR_FILE_CONTROL_NOT_FOUND);
     CHECK(!tox_file_send_chunk(a, ab, file, 0, data, 10, &chunk_error));
+    CHECK(!tox_file_send_chunk(a, ab, file, 0, NULL, 10, &chunk_error) && chunk_error == TOX_ERR_FILE_SEND_CHUNK_NULL);
 
     /* 2: the receiver waits, seeks, resumes, pauses, resumes; the sender pauses too */
     states[0].send_done = false;
