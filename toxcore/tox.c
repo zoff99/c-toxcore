@@ -2330,6 +2330,11 @@ bool tox_file_send_chunk(Tox *tox, uint32_t friend_number, uint32_t file_number,
         return false;
     }
 
+    if (data == nullptr && length != 0) {
+        SET_ERROR_PARAMETER(error, TOX_ERR_FILE_SEND_CHUNK_NULL);
+        return false;
+    }
+
     tox_lock(tox);
     const int ret = send_file_data(tox->m, friend_number, file_number, position, data, length);
     tox_unlock(tox);
