@@ -611,6 +611,17 @@ static bool cond_erin_is_back(void)
            && peer_of(4, FOUNDER) != UINT32_MAX;
 }
 
+static int want_bob_who;
+static bool cond_sees_new_bob(void)
+{
+    const int who = want_bob_who;
+    uint8_t name[TOX_MAX_NAME_LENGTH];
+    const uint32_t bob = peer_of(who, 1);
+    return bob != UINT32_MAX && tox_group_peer_get_name_size(toxes[who], groups[who], bob, NULL) == 6
+           && tox_group_peer_get_name(toxes[who], groups[who], bob, name, NULL) && memcmp(name, "Robert", 6) == 0
+           && tox_group_peer_get_status(toxes[who], groups[who], bob, NULL) == TOX_USER_STATUS_BUSY;
+}
+
 static void test_away_and_back(void)
 {
     printf("TEST one peer times out, one disconnects, the group changes, both come back\n");
@@ -652,10 +663,11 @@ static void test_away_and_back(void)
         CHECK(wait_for(cond_role_everywhere, 60000));
         CHECK(role_seen(who, 2) == TOX_GROUP_ROLE_OBSERVER);
         CHECK(tox_group_get_peer_limit(toxes[who], groups[who], NULL) == 50);
-        uint8_t name[TOX_MAX_NAME_LENGTH];
-        CHECK(tox_group_peer_get_name_size(toxes[who], groups[who], peer_of(who, 1), NULL) == 6);
-        CHECK(tox_group_peer_get_name(toxes[who], groups[who], peer_of(who, 1), name, NULL));
-        CHECK(tox_group_peer_get_status(toxes[who], groups[who], peer_of(who, 1), NULL) == TOX_USER_STATUS_BUSY);
+        /* name and status of a peer come with its own handshake, a moment later */
+        want_bob_who = who;
+        const uint64_t bob_start = now_ms();
+        CHECK(wait_for(cond_sees_new_bob, 60000));
+        printf("    %s has the new name and status of Bob after %d ms\n", names[who], (int)(now_ms() - bob_start));
     }
 }
 
