@@ -675,6 +675,13 @@ void tox_utils_callback_friend_message_v2(Tox *tox, tox_util_friend_message_v2_c
                                             size_t))callback;
 }
 
+static tox_util_friend_correct_message_v2_cb *tox_utils_friend_correct_message_v2 = NULL;
+
+void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_correct_message_v2_cb *callback)
+{
+    tox_utils_friend_correct_message_v2 = callback;
+}
+
 void (*tox_utils_friend_sync_message_v2)(struct Tox *tox, uint32_t, const uint8_t *,
         size_t);
 
@@ -838,6 +845,8 @@ void tox_utils_file_recv_control_cb(Tox *tox, uint32_t friend_number, uint32_t f
                         ||
                         (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ANSWER)
                         ||
+                        (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ALTER)
+                        ||
                         (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_SYNC)
                     ) {
                         // remove FT data from list
@@ -857,6 +866,8 @@ void tox_utils_file_recv_control_cb(Tox *tox, uint32_t friend_number, uint32_t f
                         (((global_msgv2_incoming_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_SEND)
                         ||
                         (((global_msgv2_incoming_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ANSWER)
+                        ||
+                        (((global_msgv2_incoming_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ALTER)
                         ||
                         (((global_msgv2_incoming_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_SYNC)
                     ) {
@@ -906,6 +917,8 @@ void tox_utils_file_chunk_request_cb(Tox *tox, uint32_t friend_number, uint32_t 
                     (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_SEND)
                     ||
                     (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ANSWER)
+                    ||
+                    (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ALTER)
                     ||
                     (((global_msgv2_outgoing_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_SYNC)
                 ) {
@@ -962,6 +975,8 @@ void tox_utils_file_recv_cb(Tox *tox, uint32_t friend_number, uint32_t file_numb
         ||
         (kind == TOX_FILE_KIND_MESSAGEV2_ANSWER)
         ||
+        (kind == TOX_FILE_KIND_MESSAGEV2_ALTER)
+        ||
         (kind == TOX_FILE_KIND_MESSAGEV2_SYNC)
     ) {
         global_msgv2_incoming_ft_entry *data = (global_msgv2_incoming_ft_entry *)calloc(1, sizeof(global_msgv2_incoming_ft_entry));
@@ -995,7 +1010,6 @@ void tox_utils_file_recv_cb(Tox *tox, uint32_t friend_number, uint32_t file_numb
         }
 
         return;
-    } else if (kind == TOX_FILE_KIND_MESSAGEV2_ALTER) {
     } else {
         // ------- do messageV2 stuff -------
 
@@ -1008,6 +1022,29 @@ void tox_utils_file_recv_cb(Tox *tox, uint32_t friend_number, uint32_t file_numb
         }
 
         // ------- call the real CB function -------
+    }
+}
+
+/* give a complete correction to the client, if it is a good one */
+static void tox_utils_correct_message_received(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, uint64_t raw_msg_len)
+{
+    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+
+    if (raw_msg_len < min_size || raw_msg_len > max_size) {
+        return;
+    }
+
+    // HINT: deleting a message of a friend is not supported
+    if (tox_messagev2_get_alter_type(raw_message) != TOX_MESSAGEV2_ALTER_TYPE_CORRECT) {
+        return;
+    }
+
+    if (tox_utils_friend_correct_message_v2 != NULL) {
+        tox_utils_friend_correct_message_v2(tox, friend_number, raw_message, (size_t)raw_msg_len);
     }
 }
 
@@ -1055,6 +1092,24 @@ void tox_utils_file_recv_chunk_cb(Tox *tox, uint32_t friend_number, uint32_t fil
                             return;
                         }
                         memcpy((data_ + position), data, length);
+                    }
+
+                    free(friend_pubkey);
+                    return;
+                } else if (((global_msgv2_incoming_ft_entry *)(n->data))->kind == TOX_FILE_KIND_MESSAGEV2_ALTER) {
+                    global_msgv2_incoming_ft_entry *entry = (global_msgv2_incoming_ft_entry *)(n->data);
+
+                    if (length == 0) {
+                        // FT finished
+                        tox_utils_correct_message_received(tox, friend_number, entry->msg_data, entry->file_size);
+
+                        // remove FT data from list
+                        tox_utils_list_remove(&global_msgv2_incoming_ft_list,
+                                              friend_pubkey, file_number);
+                    } else if (position < TOX_MAX_FILETRANSFER_SIZE_MSGV2 &&
+                               length <= TOX_MAX_FILETRANSFER_SIZE_MSGV2 - position) {
+                        // copy chunk into buffer
+                        memcpy(entry->msg_data + position, data, length);
                     }
 
                     free(friend_pubkey);
@@ -1346,6 +1401,72 @@ bool tox_util_friend_resend_message_v2(Tox *tox, uint32_t friend_number,
     if (error) {
         *error = TOX_ERR_FRIEND_SEND_MESSAGE_OK;
     }
+
+    return true;
+}
+
+bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number)
+{
+    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
+    return (capabilities & (TOX_CAPABILITY_MSGV2_CORRECT)) != 0;
+}
+
+bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, const uint32_t raw_msg_len)
+{
+    if (raw_message == NULL) {
+        return false;
+    }
+
+    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+
+    if (raw_msg_len < min_size || raw_msg_len > max_size) {
+        return false;
+    }
+
+    // HINT: an older client would never send a receipt, and we would send it again forever
+    if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
+        return false;
+    }
+
+    uint8_t friend_pubkey[TOX_PUBLIC_KEY_SIZE];
+
+    if (!tox_utils_friendnum_to_pubkey(tox, friend_pubkey, friend_number)) {
+        return false;
+    }
+
+    // get the memory first, so that nothing can fail anymore after the filetransfer was started
+    global_msgv2_outgoing_ft_entry *data = (global_msgv2_outgoing_ft_entry *)calloc(1, sizeof(global_msgv2_outgoing_ft_entry));
+
+    if (data == NULL) {
+        return false;
+    }
+
+    // HINT: the raw message starts with the message id
+    const char *filename = "messagev2.txt";
+    TOX_ERR_FILE_SEND error_send;
+    const uint32_t file_number = tox_file_send(tox, friend_number,
+                                 (uint32_t)TOX_FILE_KIND_MESSAGEV2_ALTER,
+                                 (uint64_t)raw_msg_len, raw_message,
+                                 (const uint8_t *)filename, strlen(filename),
+                                 &error_send);
+
+    if (file_number == UINT32_MAX || error_send != TOX_ERR_FILE_SEND_OK) {
+        free(data);
+        return false;
+    }
+
+    Messenger *m = *(Messenger **)tox;
+    data->friend_number = friend_number;
+    data->file_number = file_number;
+    data->kind = TOX_FILE_KIND_MESSAGEV2_ALTER;
+    data->file_size = raw_msg_len;
+    data->timestamp = current_time_monotonic(m->mono_time);
+    memcpy(data->msg_data, raw_message, raw_msg_len);
+    tox_utils_list_add(&global_msgv2_outgoing_ft_list, friend_pubkey, file_number, data);
 
     return true;
 }

@@ -81,6 +81,17 @@ typedef void tox_util_friend_message_v2_cb(Tox *tox, uint32_t friend_number,
 void tox_utils_callback_friend_message_v2(Tox *tox, tox_util_friend_message_v2_cb *callback);
 
 
+// HINT: receive a message that corrects (edits) the text of an older messageV2
+//       use tox_messagev2_get_message_alter_id() to get the id of the older message.
+//       every client that is built with TOX_CAPABILITIES_ACTIVE must set this callback
+// params: message       raw messageV2 data incl. header
+//         length        length of raw messageV2 data incl. header
+typedef void tox_util_friend_correct_message_v2_cb(Tox *tox, uint32_t friend_number,
+        const uint8_t *message, size_t length);
+
+void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_correct_message_v2_cb *callback);
+
+
 // HINT: receive a sync message in new messageV2 format
 // params: message       raw messageV2 data incl. header
 //         length        length of raw messageV2 data incl. header
@@ -130,6 +141,20 @@ bool tox_util_friend_resend_message_v2(Tox *tox, uint32_t friend_number,
                                        const uint8_t *raw_message,
                                        const uint32_t raw_msg_len,
                                        TOX_ERR_FRIEND_SEND_MESSAGE *error);
+
+// true -> if this friend (or relay) can correct (edit) messageV2 texts
+bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number);
+
+// send (or resend) a message that corrects an older message.
+// make it with tox_messagev2_correct_wrap(), and send the same raw message again until the receipt
+// for its own message id was received
+// params: friend_number friend to send message to
+//         raw_message   buffer of the raw message (incl. header)
+//         raw_msg_len   number of bytes length of raw message
+// return: bool          true  -> if message was sent OK
+//                       false -> also if the friend can not correct messages
+bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, const uint32_t raw_msg_len);
 
 // send a sync message
 // params: friend_number friend to send message to
