@@ -3897,7 +3897,8 @@ bool toxav_ngc_video_decode(void *vngc, uint8_t *encoded_frame_bytes, uint32_t e
             //printf("toxav_ngc_video_decode:FRAME:011\n");
             if ((frame->data[0] != NULL) && (frame->data[1] != NULL) && (frame->data[2] != NULL)) {
                 // ------ GOT a VIDEO FRAME ------
-                if ((width < frame->linesize[0]) || (height != frame->height)) {
+                if ((width < frame->linesize[0]) || (height != frame->height)
+                        || ((width / 2) < frame->linesize[1]) || ((width / 2) < frame->linesize[2])) {
                     // log error: video frame stride and height do no match input buffer stride and height
                     //printf("toxav_ngc_video_decode:error:012\n");
                     av_frame_free(&frame);
