@@ -4475,6 +4475,7 @@ typedef struct GC_Chat {
 
     int32_t     saved_invites[MAX_GC_SAVED_INVITES];
     uint8_t     saved_invites_index;
+    int32_t     inviter;  // friend whose invite we accepted; -1 once they answered
 
     /** A list of recently seen peers in case we disconnect from a private group.
      * Peers are added once they're confirmed, and only if there are vacant
@@ -25292,20 +25293,10 @@ static int tcp_relay_node_callback(void *object, uint32_t number, const IP_Port 
 {
     if (!global_force_udp_only_mode) {
         Friend_Connections *fr_c = (Friend_Connections *)object;
-        const Friend_Conn *friend_con = get_conn(fr_c, number);
 
-        if (friend_con == nullptr) {
-            return -1;
-        }
-
-        if (friend_con->crypt_connection_id != -1) {
-            return friend_add_tcp_relay(fr_c, number, ip_port, public_key);
-        }
-
-        // Save the relay for the connection, which starts on the next iteration.
-        // The friend sends the relays again only 30 seconds later.
-        friend_add_tcp_relay(fr_c, number, ip_port, public_key);
-        return add_tcp_relay(fr_c->net_crypto, ip_port, public_key);
+        // Without a crypto connection, this only saves the relay. The connection
+        // starts on the next iteration and uses the saved relays.
+        return friend_add_tcp_relay(fr_c, number, ip_port, public_key);
     } else {
         return -1;
     }
@@ -38671,6 +38662,7 @@ static int create_new_group(GC_Session *c, const uint8_t *nick, size_t nick_leng
     chat->mono_time = m->mono_time;
     chat->last_ping_interval = tm;
     chat->friend_connection_id = -1;
+    chat->inviter = -1;
 
     if (!create_new_chat_ext_keypair(chat)) {
         LOGGER_ERROR(chat->log, "Failed to create extended keypair");
@@ -38811,6 +38803,7 @@ int gc_group_load(GC_Session *c, Bin_Unpack *bu)
     chat->rng = m->rng;
     chat->last_ping_interval = tm;
     chat->friend_connection_id = -1;
+    chat->inviter = -1;
 
     // Initialise these first, because we may need to log/dealloc things on cleanup.
     chat->moderation.log = m->log;
@@ -39247,6 +39240,42 @@ static bool copy_friend_ip_port_to_gconn(const Messenger *m, int friend_number, 
     return true;
 }
 
+non_null()
+static bool setup_invite_confirmed_connection(const GC_Session *c, GC_Chat *chat,
+        GC_Connection *gconn, int friend_number, const uint8_t *data, uint16_t length)
+{
+    Node_format tcp_relays[GCC_MAX_TCP_SHARED_RELAYS];
+    const int num_nodes = unpack_nodes(tcp_relays, GCC_MAX_TCP_SHARED_RELAYS,
+                                       nullptr, data + ENC_PUBLIC_KEY_SIZE + CHAT_ID_SIZE,
+                                       length - GC_JOIN_DATA_LENGTH, true);
+
+    bool has_ip_port = gcc_ip_port_is_set(gconn);
+    if (!has_ip_port) {
+        has_ip_port = copy_friend_ip_port_to_gconn(c->messenger, friend_number, gconn);
+    }
+    gconn->friend_number = friend_number;
+
+    uint32_t tcp_relays_added = 0;
+
+    if (num_nodes > 0) {
+        tcp_relays_added = add_gc_tcp_relays(chat, gconn, tcp_relays, num_nodes);
+    } else {
+        LOGGER_WARNING(chat->log, "Invite confirm packet did not contain any TCP relays");
+    }
+
+    if (tcp_relays_added == 0 && !has_ip_port) {
+        LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
+        return false;
+    }
+
+    // If this doesn't work, we try again later.
+    add_gc_saved_peers(chat, gconn);
+
+    gconn->pending_handshake_type = HS_INVITE_REQUEST;
+
+    return true;
+}
+
 int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, const uint8_t *data, uint16_t length)
 {
     if (length < GC_JOIN_DATA_LENGTH) {
@@ -39271,42 +39300,38 @@ int handle_gc_invite_confirmed_packet(const GC_Session *c, int friend_number, co
 
     const int peer_number = get_peer_number_of_enc_pk(chat, invite_chat_pk, false);
 
+    if (peer_number == -1 && chat->inviter == friend_number) {
+        chat->inviter = -1;
+
+        // They timed out before they answered.
+        const int added = peer_add(chat, nullptr, invite_chat_pk);
+        GC_Connection *gconn = get_gc_connection(chat, added);
+
+        if (gconn == nullptr) {
+            return -3;
+        }
+
+        if (!setup_invite_confirmed_connection(c, chat, gconn, friend_number, data, length)) {
+            peer_delete(c, chat, added, nullptr);
+            return -5;
+        }
+
+        return 0;
+    }
+
+    if (chat->inviter == friend_number) {
+        chat->inviter = -1;
+    }
+
     GC_Connection *gconn = get_gc_connection(chat, peer_number);
 
     if (gconn == nullptr) {
         return -3;
     }
 
-    Node_format tcp_relays[GCC_MAX_TCP_SHARED_RELAYS];
-    const int num_nodes = unpack_nodes(tcp_relays, GCC_MAX_TCP_SHARED_RELAYS,
-                                       nullptr, data + ENC_PUBLIC_KEY_SIZE + CHAT_ID_SIZE,
-                                       length - GC_JOIN_DATA_LENGTH, true);
-
-    bool has_ip_port = gcc_ip_port_is_set(gconn);
-
-    if (!has_ip_port) {
-        has_ip_port = copy_friend_ip_port_to_gconn(c->messenger, friend_number, gconn);
-    }
-
-    gconn->friend_number = friend_number;
-
-    uint32_t tcp_relays_added = 0;
-
-    if (num_nodes > 0) {
-        tcp_relays_added = add_gc_tcp_relays(chat, gconn, tcp_relays, num_nodes);
-    } else {
-        LOGGER_WARNING(chat->log, "Invite confirm packet did not contain any TCP relays");
-    }
-
-    if (tcp_relays_added == 0 && !has_ip_port) {
-        LOGGER_ERROR(chat->log, "Got invalid connection info from peer");
+    if (!setup_invite_confirmed_connection(c, chat, gconn, friend_number, data, length)) {
         return -5;
     }
-
-    // If this doesn't work, we try again later.
-    add_gc_saved_peers(chat, gconn);
-
-    gconn->pending_handshake_type = HS_INVITE_REQUEST;
 
     return 0;
 }
@@ -39415,6 +39440,7 @@ static bool add_inviter(GC_Chat *chat, int32_t friend_number, const uint8_t *inv
 
     // Remember the friend so do_handshakes can get their IP address before they answer.
     gconn->friend_number = friend_number;
+    chat->inviter = friend_number;
     chat->join_type = HJ_PRIVATE;
 
     return true;
@@ -55401,7 +55427,7 @@ void kill_onion(Onion *onion)
 
 
 /** @brief defines for the array size and timeout for onion announce packets. */
-#define ANNOUNCE_ARRAY_SIZE 256
+#define ANNOUNCE_ARRAY_SIZE 1024
 #define ANNOUNCE_TIMEOUT 10
 
 /* How often we allow re-population when a friend has too few nodes */
@@ -61136,6 +61162,18 @@ static int rm_tcp_connection_from_conn(TCP_Connection_to *con_to, unsigned int t
     return -1;
 }
 
+non_null()
+static bool tcp_connection_to_is_full(const TCP_Connection_to *con_to)
+{
+    for (uint32_t i = 0; i < MAX_FRIEND_TCP_CONNECTIONS; ++i) {
+        if (con_to->connections[i].tcp_connection == 0) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /**
  * @return number of online connections on success.
  * @retval -1 on failure.
@@ -61705,7 +61743,8 @@ int add_tcp_relay_connection(TCP_Connections *tcp_c, int connections_number, con
         return add_tcp_number_relay_connection(tcp_c, connections_number, tcp_connections_number);
     }
 
-    if (online_tcp_connection_from_conn(con_to) >= RECOMMENDED_FRIEND_TCP_CONNECTIONS) {
+    if (tcp_connection_to_is_full(con_to)
+            || online_tcp_connection_from_conn(con_to) >= RECOMMENDED_FRIEND_TCP_CONNECTIONS) {
         return -1;
     }
 
@@ -80997,7 +81036,7 @@ bool toxav_answer(ToxAV *av, uint32_t friend_number, uint32_t audio_bit_rate, ui
 
     call = call_get(av, friend_number);
 
-    if (call == nullptr) {
+    if (call == nullptr || call->active) {
         LOGGER_API_WARNING(av->tox, "answer:fnum=%d:TOXAV_ERR_ANSWER_FRIEND_NOT_CALLING", friend_number);
         rc = TOXAV_ERR_ANSWER_FRIEND_NOT_CALLING;
         goto RETURN;
@@ -84132,6 +84171,11 @@ bool toxav_ngc_video_encode(void *vngc, const uint16_t vbitrate, const uint32_t 
     }
 
 
+    // the input picture of the encoder is made for 480x640 pixels
+    if (((uint32_t)width * height) > (480 * 640)) {
+        return false;
+    }
+
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[0], y, width * height);
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[1], u, (width / 2) * (height / 2));
     memcpy(ngc_video_coders->ngc__h264_in_pic.img.plane[2], v, (width / 2) * (height / 2));
@@ -84326,7 +84370,8 @@ bool toxav_ngc_video_decode(void *vngc, uint8_t *encoded_frame_bytes, uint32_t e
             //printf("toxav_ngc_video_decode:FRAME:011\n");
             if ((frame->data[0] != NULL) && (frame->data[1] != NULL) && (frame->data[2] != NULL)) {
                 // ------ GOT a VIDEO FRAME ------
-                if ((width < frame->linesize[0]) || (height != frame->height)) {
+                if ((width < frame->linesize[0]) || (height != frame->height)
+                        || ((width / 2) < frame->linesize[1]) || ((width / 2) < frame->linesize[2])) {
                     // log error: video frame stride and height do no match input buffer stride and height
                     //printf("toxav_ngc_video_decode:error:012\n");
                     av_frame_free(&frame);
@@ -84346,6 +84391,12 @@ bool toxav_ngc_video_decode(void *vngc, uint8_t *encoded_frame_bytes, uint32_t e
                 // ------ GOT a VIDEO FRAME ------
             } else if ((frame->format == 23) && (frame->linesize[0] > 1)
                     && (frame->linesize[1] > 1) && (frame->data[0]) && (frame->data[1])) {
+                    if ((width < frame->linesize[0]) || (height != frame->height)
+                            || (width < frame->linesize[1])) {
+                        // log error: video frame stride and height do no match input buffer stride and height
+                        av_frame_free(&frame);
+                        continue;
+                    }
                     *ystride = frame->linesize[0];
                     *ustride = frame->linesize[1] / 2;
                     *vstride = frame->linesize[1] / 2;
