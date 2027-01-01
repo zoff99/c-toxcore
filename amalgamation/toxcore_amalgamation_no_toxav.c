@@ -6541,6 +6541,12 @@ uint32_t tox_max_custom_packet_size(void);
  */
 #define TOX_MESSAGEV2_MAX_TEXT_LENGTH  4096
 
+/**
+ * Maximum length of the emoji of a MessageV2 reaction in bytes (UTF-8).
+ * HINT: one emoji can be a sequence of many unicode characters
+ */
+#define TOX_MESSAGEV2_MAX_REACTION_LENGTH  64
+
 uint32_t tox_messagev2_max_text_length(void);
 
 /**
@@ -8381,7 +8387,13 @@ enum Tox_File_Kind {
 typedef enum TOX_MESSAGEV2_ALTER_TYPE {
     TOX_MESSAGEV2_ALTER_TYPE_DELETE,
     TOX_MESSAGEV2_ALTER_TYPE_CORRECT,
+    TOX_MESSAGEV2_ALTER_TYPE_REACTION,
 } TOX_MESSAGEV2_ALTER_TYPE;
+
+typedef enum TOX_MESSAGEV2_REACTION_ACTION {
+    TOX_MESSAGEV2_REACTION_ACTION_SET = 1,
+    TOX_MESSAGEV2_REACTION_ACTION_REMOVE = 2,
+} TOX_MESSAGEV2_REACTION_ACTION;
 
 typedef enum Tox_File_Control {
 
@@ -9781,6 +9793,24 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
 bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
                                 uint8_t *raw_message, uint8_t *msgid);
+
+// wrap a reaction (an emoji) to a message of a friend or to an own message
+// HINT: everybody has only 1 reaction for each message. the newest one is used, it replaces the older ones
+//         action           TOX_MESSAGEV2_REACTION_ACTION_SET or TOX_MESSAGEV2_REACTION_ACTION_REMOVE
+//         emoji            the emoji as UTF-8 bytes. can be NULL to remove the reaction
+//         emoji_length     from 1 to TOX_MESSAGEV2_MAX_REACTION_LENGTH, or 0 to remove the reaction
+//         alter_id         message hash of the message to react to, exactly TOX_PUBLIC_KEY_SIZE byte long
+//         ts_sec           unixtimestamp of the reaction (in seconds since epoch)
+//         ts_ms            unixtimestamp of the reaction (millisecond part)
+//         raw_message      buffer that will be filled with the wrapped data. it needs a size of
+//                          tox_messagev2_size(1 + emoji_length, TOX_FILE_KIND_MESSAGEV2_ALTER,
+//                          TOX_MESSAGEV2_ALTER_TYPE_REACTION) bytes
+//         msgid            filled buffer of the message hash of the reaction itself,
+//                          exactly TOX_PUBLIC_KEY_SIZE byte long
+// return: bool             true -> if message was wrapped OK
+bool tox_messagev2_reaction_wrap(TOX_MESSAGEV2_REACTION_ACTION action, const uint8_t *emoji, uint32_t emoji_length,
+                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                 uint8_t *raw_message, uint8_t *msgid);
 /*
 * receiving
 */
@@ -9788,7 +9818,19 @@ bool tox_messagev2_get_message_id(const uint8_t *raw_message, uint8_t *msg_id);
 bool tox_messagev2_get_message_alter_id(const uint8_t *raw_message, uint8_t *alter_id);
 bool tox_messagev2_get_sync_message_pubkey(const uint8_t *raw_message, uint8_t *pubkey);
 uint32_t tox_messagev2_get_sync_message_type(const uint8_t *raw_message);
+// HINT: this can also be a type that is not in TOX_MESSAGEV2_ALTER_TYPE, when it is from a newer client
 uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message);
+// read a reaction
+//         raw_message      the raw message (incl. header)
+//         raw_message_len  number of bytes of the raw message
+//         action           is filled with the action
+//         emoji            buffer of TOX_MESSAGEV2_MAX_REACTION_LENGTH bytes, is filled with the emoji.
+//                          HINT: these are bytes from a friend, it can be something else than an emoji
+//         emoji_length     is filled with the number of bytes of the emoji, 0 when the reaction is removed
+// return: bool             true -> if it is a good reaction
+bool tox_messagev2_get_reaction(const uint8_t *raw_message, uint32_t raw_message_len,
+                                TOX_MESSAGEV2_REACTION_ACTION *action,
+                                uint8_t *emoji, uint32_t *emoji_length);
 uint32_t tox_messagev2_get_ts_sec(const uint8_t *raw_message);
 uint16_t tox_messagev2_get_ts_ms(const uint8_t *raw_message);
 bool tox_messagev2_get_sync_message_data(const uint8_t *raw_message, uint32_t raw_message_len,
@@ -15141,6 +15183,7 @@ typedef struct Messenger_Options {
 #define TOX_CAPABILITY_TOXAV_H265 ((uint64_t)1) << 5
 #define TOX_CAPABILITY_FTV2A ((uint64_t)1) << 6
 #define TOX_CAPABILITY_MSGV2_CORRECT ((uint64_t)1) << 7
+#define TOX_CAPABILITY_MSGV2_REACTION ((uint64_t)1) << 8
 /* add new flags/bits here */
 /* if the TOX_CAPABILITY_NEXT_IMPLEMENTATION flag is set it means
  * we are using a different system for indicating capabilities now,
@@ -15150,7 +15193,7 @@ typedef struct Messenger_Options {
 #define TOX_CAPABILITY_NEXT_IMPLEMENTATION ((uint64_t)1) << 63
 /* hardcoded capabilities of this version/branch of toxcore */
 #ifdef TOX_CAPABILITIES_ACTIVE
-#define TOX_CAPABILITIES_CURRENT (uint64_t)(TOX_CAPABILITY_CAPABILITIES | TOX_CAPABILITY_MSGV2 | TOX_CAPABILITY_MSGV3 | TOX_CAPABILITY_TOXAV_H264 | TOX_CAPABILITY_TOXAV_H265 | TOX_CAPABILITY_FTV2 | TOX_CAPABILITY_FTV2A | TOX_CAPABILITY_MSGV2_CORRECT)
+#define TOX_CAPABILITIES_CURRENT (uint64_t)(TOX_CAPABILITY_CAPABILITIES | TOX_CAPABILITY_MSGV2 | TOX_CAPABILITY_MSGV3 | TOX_CAPABILITY_TOXAV_H264 | TOX_CAPABILITY_TOXAV_H265 | TOX_CAPABILITY_FTV2 | TOX_CAPABILITY_FTV2A | TOX_CAPABILITY_MSGV2_CORRECT | TOX_CAPABILITY_MSGV2_REACTION)
 #else
 #define TOX_CAPABILITIES_CURRENT (uint64_t)(TOX_CAPABILITY_CAPABILITIES | TOX_CAPABILITY_TOXAV_H264 | TOX_CAPABILITY_TOXAV_H265)
 #endif
@@ -16628,6 +16671,18 @@ typedef void tox_util_friend_correct_message_v2_cb(Tox *tox, uint32_t friend_num
 void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_correct_message_v2_cb *callback);
 
 
+// HINT: receive a reaction (an emoji) to a messageV2
+//       use tox_messagev2_get_reaction() to read it, and tox_messagev2_get_message_alter_id() to get
+//       the id of the message that it belongs to.
+//       every client that is built with TOX_CAPABILITIES_ACTIVE must set this callback
+// params: message       raw messageV2 data incl. header
+//         length        length of raw messageV2 data incl. header
+typedef void tox_util_friend_reaction_v2_cb(Tox *tox, uint32_t friend_number,
+        const uint8_t *message, size_t length);
+
+void tox_utils_callback_friend_reaction_v2(Tox *tox, tox_util_friend_reaction_v2_cb *callback);
+
+
 // HINT: receive a sync message in new messageV2 format
 // params: message       raw messageV2 data incl. header
 //         length        length of raw messageV2 data incl. header
@@ -16691,6 +16746,24 @@ bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number);
 //                       false -> also if the friend can not correct messages
 bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
         const uint8_t *raw_message, const uint32_t raw_msg_len);
+
+// true -> if this friend can use reactions to messageV2
+bool tox_util_friend_can_reaction_v2(Tox *tox, uint32_t friend_number);
+
+// send (or resend) a reaction to a message.
+// make it with tox_messagev2_reaction_wrap(), and send the same raw message again until the receipt
+// for its own message id was received
+// params: friend_number friend to send message to
+//         is_relay      true -> friend_number is the relay (ToxProxy) of a friend. a relay that can save corrections
+//                       can also save reactions, and gives them to the friend without a change.
+//                       ATTENTION: check first that the friend himself can use reactions. an older client
+//                       would change the text of the message to the emoji
+//         raw_message   buffer of the raw message (incl. header)
+//         raw_msg_len   number of bytes length of raw message
+// return: bool          true  -> if message was sent OK
+//                       false -> also if the friend (or relay) can not use reactions
+bool tox_util_friend_send_reaction_v2(Tox *tox, uint32_t friend_number, bool is_relay,
+                                      const uint8_t *raw_message, const uint32_t raw_msg_len);
 
 // send a sync message
 // params: friend_number friend to send message to
@@ -66651,7 +66724,7 @@ uint32_t tox_messagev2_size(uint32_t text_length, uint32_t type, uint32_t alter_
     } else if (type == TOX_FILE_KIND_MESSAGEV2_ANSWER) {
         return (TOX_PUBLIC_KEY_SIZE + 4 + 2);
     } else { // TOX_FILE_KIND_MESSAGEV2_ALTER
-        if (alter_type == TOX_MESSAGEV2_ALTER_TYPE_CORRECT) {
+        if (alter_type == TOX_MESSAGEV2_ALTER_TYPE_CORRECT || alter_type == TOX_MESSAGEV2_ALTER_TYPE_REACTION) {
             return (TOX_PUBLIC_KEY_SIZE + 32 + 4 + 2 + 1 + text_length);
         } else { // TOX_MESSAGEV2_ALTER_TYPE_DELETE
             return (TOX_PUBLIC_KEY_SIZE + 32 + 4 + 2 + 1);
@@ -66805,19 +66878,14 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
     return result_code;
 }
 
-bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
-                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
-                                uint8_t *raw_message, uint8_t *msgid)
+/*
+ * write the header of a message that alters an older message, with a new random message id
+ *
+ * return: where the data after the header starts
+ */
+static uint8_t *messagev2_alter_header_wrap(uint8_t alter_type, const uint8_t *alter_id, uint32_t ts_sec,
+        uint16_t ts_ms, uint8_t *raw_message, uint8_t *msgid)
 {
-    if (message_text == nullptr || alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
-        return false;
-    }
-
-    if (text_length == 0 || text_length > TOX_MESSAGEV2_MAX_TEXT_LENGTH) {
-        return false;
-    }
-
-    const uint8_t alter_type = TOX_MESSAGEV2_ALTER_TYPE_CORRECT;
     uint8_t *raw_message_cpy = raw_message;
 
     /* Tox keys are 32 bytes, so we use this directly as new "message id" */
@@ -66838,7 +66906,58 @@ bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_tex
     memcpy(raw_message_cpy, alter_id, TOX_PUBLIC_KEY_SIZE);
     raw_message_cpy += TOX_PUBLIC_KEY_SIZE;
 
-    memcpy(raw_message_cpy, message_text, text_length);
+    return raw_message_cpy;
+}
+
+static bool messagev2_reaction_is_valid(uint32_t action, uint32_t emoji_length)
+{
+    if (action == TOX_MESSAGEV2_REACTION_ACTION_SET) {
+        return emoji_length > 0 && emoji_length <= TOX_MESSAGEV2_MAX_REACTION_LENGTH;
+    }
+
+    return action == TOX_MESSAGEV2_REACTION_ACTION_REMOVE && emoji_length == 0;
+}
+
+bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
+                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                uint8_t *raw_message, uint8_t *msgid)
+{
+    if (message_text == nullptr || alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
+        return false;
+    }
+
+    if (text_length == 0 || text_length > TOX_MESSAGEV2_MAX_TEXT_LENGTH) {
+        return false;
+    }
+
+    uint8_t *message_text_cpy = messagev2_alter_header_wrap(TOX_MESSAGEV2_ALTER_TYPE_CORRECT, alter_id, ts_sec, ts_ms,
+                                raw_message, msgid);
+    memcpy(message_text_cpy, message_text, text_length);
+
+    return true;
+}
+
+bool tox_messagev2_reaction_wrap(TOX_MESSAGEV2_REACTION_ACTION action, const uint8_t *emoji, uint32_t emoji_length,
+                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                 uint8_t *raw_message, uint8_t *msgid)
+{
+    if (alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
+        return false;
+    }
+
+    if (!messagev2_reaction_is_valid(action, emoji_length) || (emoji == nullptr && emoji_length > 0)) {
+        return false;
+    }
+
+    const uint8_t action_byte = (uint8_t)action;
+    uint8_t *raw_message_cpy = messagev2_alter_header_wrap(TOX_MESSAGEV2_ALTER_TYPE_REACTION, alter_id, ts_sec, ts_ms,
+                               raw_message, msgid);
+    memcpy(raw_message_cpy, &action_byte, 1);
+    raw_message_cpy += 1;
+
+    if (emoji_length > 0) {
+        memcpy(raw_message_cpy, emoji, emoji_length);
+    }
 
     return true;
 }
@@ -66911,14 +67030,43 @@ uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message)
     }
 
     uint8_t return_value;
+    // HINT: a type that we do not know must stay unknown, or else it would be used as a correction
     memcpy(&return_value, raw_message + TOX_PUBLIC_KEY_SIZE + 4 + 2, sizeof(return_value));
 
-    // HINT: crude check, that type will be a valid value
-    if (return_value != TOX_MESSAGEV2_ALTER_TYPE_DELETE) {
-        return_value = TOX_MESSAGEV2_ALTER_TYPE_CORRECT;
+    return return_value;
+}
+
+bool tox_messagev2_get_reaction(const uint8_t *raw_message, uint32_t raw_message_len,
+                                TOX_MESSAGEV2_REACTION_ACTION *action,
+                                uint8_t *emoji, uint32_t *emoji_length)
+{
+    if (raw_message == nullptr || action == nullptr || emoji == nullptr || emoji_length == nullptr) {
+        return false;
     }
 
-    return return_value;
+    // HINT: after the header there is always 1 byte for the action
+    const uint32_t emoji_start = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER, TOX_MESSAGEV2_ALTER_TYPE_REACTION);
+
+    if (raw_message_len < emoji_start) {
+        return false;
+    }
+
+    if (tox_messagev2_get_alter_type(raw_message) != TOX_MESSAGEV2_ALTER_TYPE_REACTION) {
+        return false;
+    }
+
+    const uint8_t action_byte = raw_message[emoji_start - 1];
+    const uint32_t length = raw_message_len - emoji_start;
+
+    if (!messagev2_reaction_is_valid(action_byte, length)) {
+        return false;
+    }
+
+    *action = (TOX_MESSAGEV2_REACTION_ACTION)action_byte;
+    *emoji_length = length;
+    memcpy(emoji, raw_message + emoji_start, length);
+
+    return true;
 }
 
 uint32_t tox_messagev2_get_ts_sec(const uint8_t *raw_message)
@@ -77875,6 +78023,13 @@ void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_corr
     tox_utils_friend_correct_message_v2 = callback;
 }
 
+static tox_util_friend_reaction_v2_cb *tox_utils_friend_reaction_v2 = NULL;
+
+void tox_utils_callback_friend_reaction_v2(Tox *tox, tox_util_friend_reaction_v2_cb *callback)
+{
+    tox_utils_friend_reaction_v2 = callback;
+}
+
 void (*tox_utils_friend_sync_message_v2)(struct Tox *tox, uint32_t, const uint8_t *,
         size_t);
 
@@ -78241,6 +78396,30 @@ static void tox_utils_correct_message_received(Tox *tox, uint32_t friend_number,
     }
 }
 
+static bool tox_utils_is_good_reaction(const uint8_t *raw_message, uint64_t raw_msg_len)
+{
+    TOX_MESSAGEV2_REACTION_ACTION action;
+    uint8_t emoji[TOX_MESSAGEV2_MAX_REACTION_LENGTH];
+    uint32_t emoji_length = 0;
+
+    return raw_msg_len <= TOX_MAX_FILETRANSFER_SIZE_MSGV2
+           && tox_messagev2_get_reaction(raw_message, (uint32_t)raw_msg_len, &action, emoji, &emoji_length);
+}
+
+/* a friend has sent a complete message that alters an older message */
+static void tox_utils_alter_message_received(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, uint64_t raw_msg_len)
+{
+    if (!tox_utils_is_good_reaction(raw_message, raw_msg_len)) {
+        tox_utils_correct_message_received(tox, friend_number, raw_message, raw_msg_len);
+        return;
+    }
+
+    if (tox_utils_friend_reaction_v2 != NULL) {
+        tox_utils_friend_reaction_v2(tox, friend_number, raw_message, (size_t)raw_msg_len);
+    }
+}
+
 void tox_utils_file_recv_chunk_cb(Tox *tox, uint32_t friend_number, uint32_t file_number,
                                   uint64_t position, const uint8_t *data, size_t length,
                                   void *user_data)
@@ -78294,7 +78473,7 @@ void tox_utils_file_recv_chunk_cb(Tox *tox, uint32_t friend_number, uint32_t fil
 
                     if (length == 0) {
                         // FT finished
-                        tox_utils_correct_message_received(tox, friend_number, entry->msg_data, entry->file_size);
+                        tox_utils_alter_message_received(tox, friend_number, entry->msg_data, entry->file_size);
 
                         // remove FT data from list
                         tox_utils_list_remove(&global_msgv2_incoming_ft_list,
@@ -78598,33 +78777,10 @@ bool tox_util_friend_resend_message_v2(Tox *tox, uint32_t friend_number,
     return true;
 }
 
-bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number)
-{
-    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
-    return (capabilities & (TOX_CAPABILITY_MSGV2_CORRECT)) != 0;
-}
-
-bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+/* send a message that alters an older message. the caller has checked it already */
+static bool tox_utils_send_alter_message(Tox *tox, uint32_t friend_number,
         const uint8_t *raw_message, const uint32_t raw_msg_len)
 {
-    if (raw_message == NULL) {
-        return false;
-    }
-
-    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
-                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
-    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
-                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
-
-    if (raw_msg_len < min_size || raw_msg_len > max_size) {
-        return false;
-    }
-
-    // HINT: an older client would never send a receipt, and we would send it again forever
-    if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
-        return false;
-    }
-
     uint8_t friend_pubkey[TOX_PUBLIC_KEY_SIZE];
 
     if (!tox_utils_friendnum_to_pubkey(tox, friend_pubkey, friend_number)) {
@@ -78662,6 +78818,60 @@ bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
     tox_utils_list_add(&global_msgv2_outgoing_ft_list, friend_pubkey, file_number, data);
 
     return true;
+}
+
+bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number)
+{
+    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
+    return (capabilities & (TOX_CAPABILITY_MSGV2_CORRECT)) != 0;
+}
+
+bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, const uint32_t raw_msg_len)
+{
+    if (raw_message == NULL) {
+        return false;
+    }
+
+    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+
+    if (raw_msg_len < min_size || raw_msg_len > max_size) {
+        return false;
+    }
+
+    // HINT: an older client would never send a receipt, and we would send it again forever
+    if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
+        return false;
+    }
+
+    return tox_utils_send_alter_message(tox, friend_number, raw_message, raw_msg_len);
+}
+
+bool tox_util_friend_can_reaction_v2(Tox *tox, uint32_t friend_number)
+{
+    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
+    return (capabilities & (TOX_CAPABILITY_MSGV2_REACTION)) != 0;
+}
+
+bool tox_util_friend_send_reaction_v2(Tox *tox, uint32_t friend_number, bool is_relay,
+                                      const uint8_t *raw_message, const uint32_t raw_msg_len)
+{
+    if (raw_message == NULL || !tox_utils_is_good_reaction(raw_message, raw_msg_len)) {
+        return false;
+    }
+
+    // HINT: an older client would use the emoji as the new text of the message
+    const bool can_get_it = is_relay ? tox_util_friend_can_correct_message_v2(tox, friend_number)
+                            : tox_util_friend_can_reaction_v2(tox, friend_number);
+
+    if (!can_get_it) {
+        return false;
+    }
+
+    return tox_utils_send_alter_message(tox, friend_number, raw_message, raw_msg_len);
 }
 
 bool tox_util_friend_send_sync_message_v2(Tox *tox, uint32_t friend_number,
