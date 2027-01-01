@@ -75,11 +75,26 @@ msg id      |32         | *uint8_t hash (what hash function?) to uniquely identi
 alter ts    |4          | uint32_t unixtimestamp in UTC of local clock (NTP time if poosible -> client?)
             |           | when the user typed the message
 alter ts ms |2          | uint16_t unixtimestamp ms part
-alter type  |1          | uint8_t values: 0 -> delete message, 1 -> change text
+alter type  |1          | uint8_t values: 0 -> delete message, 1 -> change text, 2 -> reaction
 alter id    |32         | *uint8_t hash to identify the message to alter/delete
 msg txt     |[0, 4096]  | Altered Message as a UTF8 byte string or 0 length on delete
  4096 = TOX_MESSAGEV2_MAX_TEXT_LENGTH
 ```
+
+a reaction (alter type 2) has this after the alter id:
+
+```
+what        |Length     | Contents
+----------------------------------------------------------------
+action      |1          | uint8_t values: 1 -> set reaction, 2 -> remove reaction
+emoji       |[0, 64]    | the emoji as a UTF8 byte string, or 0 length on remove
+ 64 = TOX_MESSAGEV2_MAX_REACTION_LENGTH
+```
+
+- every user has only 1 reaction for each message. the newest one (by alter ts and alter ts ms) is used.
+- a reaction is only sent to a friend that has the capability TOX_CAPABILITY_MSGV2_REACTION.
+  older clients use every alter type that is not 0 as a changed text.
+- a message with an unknown alter type must be ignored.
 
 new filetransfer type:
 ----------------------

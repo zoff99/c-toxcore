@@ -5396,7 +5396,7 @@ uint32_t tox_messagev2_size(uint32_t text_length, uint32_t type, uint32_t alter_
     } else if (type == TOX_FILE_KIND_MESSAGEV2_ANSWER) {
         return (TOX_PUBLIC_KEY_SIZE + 4 + 2);
     } else { // TOX_FILE_KIND_MESSAGEV2_ALTER
-        if (alter_type == TOX_MESSAGEV2_ALTER_TYPE_CORRECT) {
+        if (alter_type == TOX_MESSAGEV2_ALTER_TYPE_CORRECT || alter_type == TOX_MESSAGEV2_ALTER_TYPE_REACTION) {
             return (TOX_PUBLIC_KEY_SIZE + 32 + 4 + 2 + 1 + text_length);
         } else { // TOX_MESSAGEV2_ALTER_TYPE_DELETE
             return (TOX_PUBLIC_KEY_SIZE + 32 + 4 + 2 + 1);
@@ -5550,19 +5550,14 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
     return result_code;
 }
 
-bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
-                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
-                                uint8_t *raw_message, uint8_t *msgid)
+/*
+ * write the header of a message that alters an older message, with a new random message id
+ *
+ * return: where the data after the header starts
+ */
+static uint8_t *messagev2_alter_header_wrap(uint8_t alter_type, const uint8_t *alter_id, uint32_t ts_sec,
+        uint16_t ts_ms, uint8_t *raw_message, uint8_t *msgid)
 {
-    if (message_text == nullptr || alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
-        return false;
-    }
-
-    if (text_length == 0 || text_length > TOX_MESSAGEV2_MAX_TEXT_LENGTH) {
-        return false;
-    }
-
-    const uint8_t alter_type = TOX_MESSAGEV2_ALTER_TYPE_CORRECT;
     uint8_t *raw_message_cpy = raw_message;
 
     /* Tox keys are 32 bytes, so we use this directly as new "message id" */
@@ -5583,7 +5578,58 @@ bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_tex
     memcpy(raw_message_cpy, alter_id, TOX_PUBLIC_KEY_SIZE);
     raw_message_cpy += TOX_PUBLIC_KEY_SIZE;
 
-    memcpy(raw_message_cpy, message_text, text_length);
+    return raw_message_cpy;
+}
+
+static bool messagev2_reaction_is_valid(uint32_t action, uint32_t emoji_length)
+{
+    if (action == TOX_MESSAGEV2_REACTION_ACTION_SET) {
+        return emoji_length > 0 && emoji_length <= TOX_MESSAGEV2_MAX_REACTION_LENGTH;
+    }
+
+    return action == TOX_MESSAGEV2_REACTION_ACTION_REMOVE && emoji_length == 0;
+}
+
+bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
+                                const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                uint8_t *raw_message, uint8_t *msgid)
+{
+    if (message_text == nullptr || alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
+        return false;
+    }
+
+    if (text_length == 0 || text_length > TOX_MESSAGEV2_MAX_TEXT_LENGTH) {
+        return false;
+    }
+
+    uint8_t *message_text_cpy = messagev2_alter_header_wrap(TOX_MESSAGEV2_ALTER_TYPE_CORRECT, alter_id, ts_sec, ts_ms,
+                                raw_message, msgid);
+    memcpy(message_text_cpy, message_text, text_length);
+
+    return true;
+}
+
+bool tox_messagev2_reaction_wrap(TOX_MESSAGEV2_REACTION_ACTION action, const uint8_t *emoji, uint32_t emoji_length,
+                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                 uint8_t *raw_message, uint8_t *msgid)
+{
+    if (alter_id == nullptr || raw_message == nullptr || msgid == nullptr) {
+        return false;
+    }
+
+    if (!messagev2_reaction_is_valid(action, emoji_length) || (emoji == nullptr && emoji_length > 0)) {
+        return false;
+    }
+
+    const uint8_t action_byte = (uint8_t)action;
+    uint8_t *raw_message_cpy = messagev2_alter_header_wrap(TOX_MESSAGEV2_ALTER_TYPE_REACTION, alter_id, ts_sec, ts_ms,
+                               raw_message, msgid);
+    memcpy(raw_message_cpy, &action_byte, 1);
+    raw_message_cpy += 1;
+
+    if (emoji_length > 0) {
+        memcpy(raw_message_cpy, emoji, emoji_length);
+    }
 
     return true;
 }
@@ -5656,14 +5702,43 @@ uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message)
     }
 
     uint8_t return_value;
+    // HINT: a type that we do not know must stay unknown, or else it would be used as a correction
     memcpy(&return_value, raw_message + TOX_PUBLIC_KEY_SIZE + 4 + 2, sizeof(return_value));
 
-    // HINT: crude check, that type will be a valid value
-    if (return_value != TOX_MESSAGEV2_ALTER_TYPE_DELETE) {
-        return_value = TOX_MESSAGEV2_ALTER_TYPE_CORRECT;
+    return return_value;
+}
+
+bool tox_messagev2_get_reaction(const uint8_t *raw_message, uint32_t raw_message_len,
+                                TOX_MESSAGEV2_REACTION_ACTION *action,
+                                uint8_t *emoji, uint32_t *emoji_length)
+{
+    if (raw_message == nullptr || action == nullptr || emoji == nullptr || emoji_length == nullptr) {
+        return false;
     }
 
-    return return_value;
+    // HINT: after the header there is always 1 byte for the action
+    const uint32_t emoji_start = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER, TOX_MESSAGEV2_ALTER_TYPE_REACTION);
+
+    if (raw_message_len < emoji_start) {
+        return false;
+    }
+
+    if (tox_messagev2_get_alter_type(raw_message) != TOX_MESSAGEV2_ALTER_TYPE_REACTION) {
+        return false;
+    }
+
+    const uint8_t action_byte = raw_message[emoji_start - 1];
+    const uint32_t length = raw_message_len - emoji_start;
+
+    if (!messagev2_reaction_is_valid(action_byte, length)) {
+        return false;
+    }
+
+    *action = (TOX_MESSAGEV2_REACTION_ACTION)action_byte;
+    *emoji_length = length;
+    memcpy(emoji, raw_message + emoji_start, length);
+
+    return true;
 }
 
 uint32_t tox_messagev2_get_ts_sec(const uint8_t *raw_message)
