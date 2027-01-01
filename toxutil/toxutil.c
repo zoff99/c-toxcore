@@ -1405,33 +1405,10 @@ bool tox_util_friend_resend_message_v2(Tox *tox, uint32_t friend_number,
     return true;
 }
 
-bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number)
-{
-    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
-    return (capabilities & (TOX_CAPABILITY_MSGV2_CORRECT)) != 0;
-}
-
-bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+/* send a message that alters an older message. the caller has checked it already */
+static bool tox_utils_send_alter_message(Tox *tox, uint32_t friend_number,
         const uint8_t *raw_message, const uint32_t raw_msg_len)
 {
-    if (raw_message == NULL) {
-        return false;
-    }
-
-    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
-                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
-    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
-                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
-
-    if (raw_msg_len < min_size || raw_msg_len > max_size) {
-        return false;
-    }
-
-    // HINT: an older client would never send a receipt, and we would send it again forever
-    if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
-        return false;
-    }
-
     uint8_t friend_pubkey[TOX_PUBLIC_KEY_SIZE];
 
     if (!tox_utils_friendnum_to_pubkey(tox, friend_pubkey, friend_number)) {
@@ -1469,6 +1446,36 @@ bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
     tox_utils_list_add(&global_msgv2_outgoing_ft_list, friend_pubkey, file_number, data);
 
     return true;
+}
+
+bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number)
+{
+    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
+    return (capabilities & (TOX_CAPABILITY_MSGV2_CORRECT)) != 0;
+}
+
+bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, const uint32_t raw_msg_len)
+{
+    if (raw_message == NULL) {
+        return false;
+    }
+
+    const uint32_t min_size = tox_messagev2_size(1, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+    const uint32_t max_size = tox_messagev2_size(TOX_MESSAGEV2_MAX_TEXT_LENGTH, TOX_FILE_KIND_MESSAGEV2_ALTER,
+                              TOX_MESSAGEV2_ALTER_TYPE_CORRECT);
+
+    if (raw_msg_len < min_size || raw_msg_len > max_size) {
+        return false;
+    }
+
+    // HINT: an older client would never send a receipt, and we would send it again forever
+    if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
+        return false;
+    }
+
+    return tox_utils_send_alter_message(tox, friend_number, raw_message, raw_msg_len);
 }
 
 bool tox_util_friend_send_sync_message_v2(Tox *tox, uint32_t friend_number,
