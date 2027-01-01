@@ -96,6 +96,7 @@ typedef struct Messenger_Options {
 #define TOX_CAPABILITY_TOXAV_H265 ((uint64_t)1) << 5
 #define TOX_CAPABILITY_FTV2A ((uint64_t)1) << 6
 #define TOX_CAPABILITY_MSGV2_CORRECT ((uint64_t)1) << 7
+#define TOX_CAPABILITY_MSGV2_REACTION ((uint64_t)1) << 8
 /* add new flags/bits here */
 /* if the TOX_CAPABILITY_NEXT_IMPLEMENTATION flag is set it means
  * we are using a different system for indicating capabilities now,
