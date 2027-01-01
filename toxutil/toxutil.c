@@ -682,6 +682,13 @@ void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_corr
     tox_utils_friend_correct_message_v2 = callback;
 }
 
+static tox_util_friend_reaction_v2_cb *tox_utils_friend_reaction_v2 = NULL;
+
+void tox_utils_callback_friend_reaction_v2(Tox *tox, tox_util_friend_reaction_v2_cb *callback)
+{
+    tox_utils_friend_reaction_v2 = callback;
+}
+
 void (*tox_utils_friend_sync_message_v2)(struct Tox *tox, uint32_t, const uint8_t *,
         size_t);
 
@@ -1048,6 +1055,30 @@ static void tox_utils_correct_message_received(Tox *tox, uint32_t friend_number,
     }
 }
 
+static bool tox_utils_is_good_reaction(const uint8_t *raw_message, uint64_t raw_msg_len)
+{
+    TOX_MESSAGEV2_REACTION_ACTION action;
+    uint8_t emoji[TOX_MESSAGEV2_MAX_REACTION_LENGTH];
+    uint32_t emoji_length = 0;
+
+    return raw_msg_len <= TOX_MAX_FILETRANSFER_SIZE_MSGV2
+           && tox_messagev2_get_reaction(raw_message, (uint32_t)raw_msg_len, &action, emoji, &emoji_length);
+}
+
+/* a friend has sent a complete message that alters an older message */
+static void tox_utils_alter_message_received(Tox *tox, uint32_t friend_number,
+        const uint8_t *raw_message, uint64_t raw_msg_len)
+{
+    if (!tox_utils_is_good_reaction(raw_message, raw_msg_len)) {
+        tox_utils_correct_message_received(tox, friend_number, raw_message, raw_msg_len);
+        return;
+    }
+
+    if (tox_utils_friend_reaction_v2 != NULL) {
+        tox_utils_friend_reaction_v2(tox, friend_number, raw_message, (size_t)raw_msg_len);
+    }
+}
+
 void tox_utils_file_recv_chunk_cb(Tox *tox, uint32_t friend_number, uint32_t file_number,
                                   uint64_t position, const uint8_t *data, size_t length,
                                   void *user_data)
@@ -1101,7 +1132,7 @@ void tox_utils_file_recv_chunk_cb(Tox *tox, uint32_t friend_number, uint32_t fil
 
                     if (length == 0) {
                         // FT finished
-                        tox_utils_correct_message_received(tox, friend_number, entry->msg_data, entry->file_size);
+                        tox_utils_alter_message_received(tox, friend_number, entry->msg_data, entry->file_size);
 
                         // remove FT data from list
                         tox_utils_list_remove(&global_msgv2_incoming_ft_list,
@@ -1472,6 +1503,30 @@ bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
 
     // HINT: an older client would never send a receipt, and we would send it again forever
     if (!tox_util_friend_can_correct_message_v2(tox, friend_number)) {
+        return false;
+    }
+
+    return tox_utils_send_alter_message(tox, friend_number, raw_message, raw_msg_len);
+}
+
+bool tox_util_friend_can_reaction_v2(Tox *tox, uint32_t friend_number)
+{
+    const uint64_t capabilities = tox_friend_get_capabilities(tox, friend_number);
+    return (capabilities & (TOX_CAPABILITY_MSGV2_REACTION)) != 0;
+}
+
+bool tox_util_friend_send_reaction_v2(Tox *tox, uint32_t friend_number, bool is_relay,
+                                      const uint8_t *raw_message, const uint32_t raw_msg_len)
+{
+    if (raw_message == NULL || !tox_utils_is_good_reaction(raw_message, raw_msg_len)) {
+        return false;
+    }
+
+    // HINT: an older client would use the emoji as the new text of the message
+    const bool can_get_it = is_relay ? tox_util_friend_can_correct_message_v2(tox, friend_number)
+                            : tox_util_friend_can_reaction_v2(tox, friend_number);
+
+    if (!can_get_it) {
         return false;
     }
 

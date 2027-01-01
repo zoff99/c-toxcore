@@ -92,6 +92,18 @@ typedef void tox_util_friend_correct_message_v2_cb(Tox *tox, uint32_t friend_num
 void tox_utils_callback_friend_correct_message_v2(Tox *tox, tox_util_friend_correct_message_v2_cb *callback);
 
 
+// HINT: receive a reaction (an emoji) to a messageV2
+//       use tox_messagev2_get_reaction() to read it, and tox_messagev2_get_message_alter_id() to get
+//       the id of the message that it belongs to.
+//       every client that is built with TOX_CAPABILITIES_ACTIVE must set this callback
+// params: message       raw messageV2 data incl. header
+//         length        length of raw messageV2 data incl. header
+typedef void tox_util_friend_reaction_v2_cb(Tox *tox, uint32_t friend_number,
+        const uint8_t *message, size_t length);
+
+void tox_utils_callback_friend_reaction_v2(Tox *tox, tox_util_friend_reaction_v2_cb *callback);
+
+
 // HINT: receive a sync message in new messageV2 format
 // params: message       raw messageV2 data incl. header
 //         length        length of raw messageV2 data incl. header
@@ -155,6 +167,24 @@ bool tox_util_friend_can_correct_message_v2(Tox *tox, uint32_t friend_number);
 //                       false -> also if the friend can not correct messages
 bool tox_util_friend_send_correct_message_v2(Tox *tox, uint32_t friend_number,
         const uint8_t *raw_message, const uint32_t raw_msg_len);
+
+// true -> if this friend can use reactions to messageV2
+bool tox_util_friend_can_reaction_v2(Tox *tox, uint32_t friend_number);
+
+// send (or resend) a reaction to a message.
+// make it with tox_messagev2_reaction_wrap(), and send the same raw message again until the receipt
+// for its own message id was received
+// params: friend_number friend to send message to
+//         is_relay      true -> friend_number is the relay (ToxProxy) of a friend. a relay that can save corrections
+//                       can also save reactions, and gives them to the friend without a change.
+//                       ATTENTION: check first that the friend himself can use reactions. an older client
+//                       would change the text of the message to the emoji
+//         raw_message   buffer of the raw message (incl. header)
+//         raw_msg_len   number of bytes length of raw message
+// return: bool          true  -> if message was sent OK
+//                       false -> also if the friend (or relay) can not use reactions
+bool tox_util_friend_send_reaction_v2(Tox *tox, uint32_t friend_number, bool is_relay,
+                                      const uint8_t *raw_message, const uint32_t raw_msg_len);
 
 // send a sync message
 // params: friend_number friend to send message to
