@@ -326,6 +326,12 @@ uint32_t tox_max_custom_packet_size(void);
  */
 #define TOX_MESSAGEV2_MAX_TEXT_LENGTH  4096
 
+/**
+ * Maximum length of the emoji of a MessageV2 reaction in bytes (UTF-8).
+ * HINT: one emoji can be a sequence of many unicode characters
+ */
+#define TOX_MESSAGEV2_MAX_REACTION_LENGTH  64
+
 uint32_t tox_messagev2_max_text_length(void);
 
 /**
@@ -2166,7 +2172,13 @@ enum Tox_File_Kind {
 typedef enum TOX_MESSAGEV2_ALTER_TYPE {
     TOX_MESSAGEV2_ALTER_TYPE_DELETE,
     TOX_MESSAGEV2_ALTER_TYPE_CORRECT,
+    TOX_MESSAGEV2_ALTER_TYPE_REACTION,
 } TOX_MESSAGEV2_ALTER_TYPE;
+
+typedef enum TOX_MESSAGEV2_REACTION_ACTION {
+    TOX_MESSAGEV2_REACTION_ACTION_SET = 1,
+    TOX_MESSAGEV2_REACTION_ACTION_REMOVE = 2,
+} TOX_MESSAGEV2_REACTION_ACTION;
 
 typedef enum Tox_File_Control {
 
@@ -3566,6 +3578,24 @@ bool tox_messagev2_wrap(uint32_t text_length, uint32_t type,
 bool tox_messagev2_correct_wrap(uint32_t text_length, const uint8_t *message_text,
                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
                                 uint8_t *raw_message, uint8_t *msgid);
+
+// wrap a reaction (an emoji) to a message of a friend or to an own message
+// HINT: everybody has only 1 reaction for each message. the newest one is used, it replaces the older ones
+//         action           TOX_MESSAGEV2_REACTION_ACTION_SET or TOX_MESSAGEV2_REACTION_ACTION_REMOVE
+//         emoji            the emoji as UTF-8 bytes. can be NULL to remove the reaction
+//         emoji_length     from 1 to TOX_MESSAGEV2_MAX_REACTION_LENGTH, or 0 to remove the reaction
+//         alter_id         message hash of the message to react to, exactly TOX_PUBLIC_KEY_SIZE byte long
+//         ts_sec           unixtimestamp of the reaction (in seconds since epoch)
+//         ts_ms            unixtimestamp of the reaction (millisecond part)
+//         raw_message      buffer that will be filled with the wrapped data. it needs a size of
+//                          tox_messagev2_size(1 + emoji_length, TOX_FILE_KIND_MESSAGEV2_ALTER,
+//                          TOX_MESSAGEV2_ALTER_TYPE_REACTION) bytes
+//         msgid            filled buffer of the message hash of the reaction itself,
+//                          exactly TOX_PUBLIC_KEY_SIZE byte long
+// return: bool             true -> if message was wrapped OK
+bool tox_messagev2_reaction_wrap(TOX_MESSAGEV2_REACTION_ACTION action, const uint8_t *emoji, uint32_t emoji_length,
+                                 const uint8_t *alter_id, uint32_t ts_sec, uint16_t ts_ms,
+                                 uint8_t *raw_message, uint8_t *msgid);
 /*
 * receiving
 */
@@ -3573,7 +3603,19 @@ bool tox_messagev2_get_message_id(const uint8_t *raw_message, uint8_t *msg_id);
 bool tox_messagev2_get_message_alter_id(const uint8_t *raw_message, uint8_t *alter_id);
 bool tox_messagev2_get_sync_message_pubkey(const uint8_t *raw_message, uint8_t *pubkey);
 uint32_t tox_messagev2_get_sync_message_type(const uint8_t *raw_message);
+// HINT: this can also be a type that is not in TOX_MESSAGEV2_ALTER_TYPE, when it is from a newer client
 uint8_t tox_messagev2_get_alter_type(const uint8_t *raw_message);
+// read a reaction
+//         raw_message      the raw message (incl. header)
+//         raw_message_len  number of bytes of the raw message
+//         action           is filled with the action
+//         emoji            buffer of TOX_MESSAGEV2_MAX_REACTION_LENGTH bytes, is filled with the emoji.
+//                          HINT: these are bytes from a friend, it can be something else than an emoji
+//         emoji_length     is filled with the number of bytes of the emoji, 0 when the reaction is removed
+// return: bool             true -> if it is a good reaction
+bool tox_messagev2_get_reaction(const uint8_t *raw_message, uint32_t raw_message_len,
+                                TOX_MESSAGEV2_REACTION_ACTION *action,
+                                uint8_t *emoji, uint32_t *emoji_length);
 uint32_t tox_messagev2_get_ts_sec(const uint8_t *raw_message);
 uint16_t tox_messagev2_get_ts_ms(const uint8_t *raw_message);
 bool tox_messagev2_get_sync_message_data(const uint8_t *raw_message, uint32_t raw_message_len,
